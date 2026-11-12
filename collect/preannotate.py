@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""C1b 预标注器 —— 视频段 → COCO 推理 → 抽帧去重 → 原图 + YOLO txt 归档
+"""C1b 预标注器 —— 视频段 → 检测推理 → 抽帧 → 原图 + YOLO txt 归档
 
-扫描 dataset/videos/{day,night}/*.mp4 中未处理（无 .done 标记）的视频段：
-    每 MIN_INTERVAL 秒抽一帧 → Detector(COCO engine) → 命中 bird（COCO id=14）
-    的帧保存 jpg + 同名 txt（class 0 = bird，YOLO 归一化坐标）
+扫描 dataset/videos/{day,night}/ 下未处理（无 .done 标记）的视频段：
+    每 MIN_INTERVAL 秒抽一帧 → Detector 推理 → 命中目标类别的帧保存 jpg + 同名 txt
+
+两种工作模式（渐进式 bootstrap，见实现文档 R4）:
+  M1 COCO 预标注（默认，阶段0 冷启动）：
+     用 COCO engine，仅保留 bird(14)，所有框写 class 0
+  M2 专用模型预标注（阶段1 之后）：
+     --classes green,blue,mixed --engine models/bird_3cls.engine
+     保留模型所有类别，txt 写模型原始 class id（人工只需纠错，无需全选）
 
 归档:
     dataset/raw/{period}/images/{视频段stem}_{帧毫秒}.jpg
@@ -12,9 +18,13 @@
 
 幂等: 段处理完整结束才写 dataset/videos/.done/{stem}；
       中断的段无 .done 标记，重跑时从头覆盖写同名帧文件，无重复产出风险。
+      --force 可忽略 .done 强制重处理（调参后重跑用）。
 
 用法:
-    python3 collect/preannotate.py [--conf 0.30] [--interval 2.0] [--engine PATH]
+    python3 collect/preannotate.py                      # COCO 模式，conf=0.10 + CLAHE
+    python3 collect/preannotate.py --force              # 忽略已完成标记重跑
+    python3 collect/preannotate.py --engine models/bird_3cls.engine \\
+            --classes green,blue,mixed                 # 专用模型模式
 """
 
 from __future__ import print_function
@@ -67,6 +77,25 @@ VIDEO_DIR = os.path.join(BASE_DIR, 'dataset', 'videos')
 RAW_DIR = os.path.join(BASE_DIR, 'dataset', 'raw')
 DONE_DIR = os.path.join(VIDEO_DIR, '.done')
 DEFAULT_ENGINE = os.path.join(BASE_DIR, 'models', 'yolov8n_coco.engine')
+DEFAULT_CLASSES_3 = 'green,blue,mixed'
+
+
+def make_clahe():
+    """CLAHE 增强器（可选，--clahe 开启）。
+
+    实测警告（实现文档 R6）: 在真实素材上 14 张对比测试发现，CLAHE 会
+    系统性把画面背景的蓝色塑料盆误检为 bird（9/14 张，0.06~0.18），
+    而原图模式 14/14 张零误检。且部分帧检出反而倒退（0.409→0.098）。
+    因此默认关闭，仅保留作实验开关。"""
+    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+
+def apply_clahe(img, clahe):
+    """LAB 空间对 L 通道做 CLAHE，返回增强后的 BGR 图。"""
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab)
+    l = clahe.apply(l)
+    return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
 
 
 def probe_real_fps(video_path):
@@ -133,20 +162,31 @@ def process_video(detector, video_path, period, args):
         next_t = t + args.interval
         sampled += 1
 
-        dets = detector.infer(frame)
-        birds = [d for d in dets if d['cls'] == BIRD_ID]
-        if not birds:
+        # CLAHE 只用于推理；保存的永远是原图（标注坐标不受影响）
+        infer_frame = apply_clahe(frame, args._clahe) if args.clahe else frame
+        dets = detector.infer(infer_frame)
+
+        # 类别筛选: COCO 模式仅保留 bird；专用模型模式保留全部
+        if args._keep_ids is None:
+            targets = dets
+        else:
+            targets = [d for d in dets if d['cls'] in args._keep_ids]
+        if not targets:
             continue
 
         h, w = frame.shape[:2]
         lines = []
-        for b in birds:
+        for b in targets:
             x1, y1, x2, y2 = b['box']
             cx = (x1 + x2) / 2.0 / w
             cy = (y1 + y2) / 2.0 / h
             bw = (x2 - x1) / w
             bh = (y2 - y1) / h
-            lines.append('0 %.6f %.6f %.6f %.6f' % (cx, cy, bw, bh))
+            # COCO 模式统一写 0（=bird，人工在 makesense 里下拉改类）；
+            # 专用模型模式写原始 class id（人工只需纠错）
+            cls_out = 0 if args._remap_to_zero else b['cls']
+            lines.append('%d %.6f %.6f %.6f %.6f'
+                         % (cls_out, cx, cy, bw, bh))
 
         frame_name = '%s_%d' % (stem, int(round(t * 1000)))
         jpg_path = os.path.join(images_dir, frame_name + '.jpg')
@@ -163,8 +203,9 @@ def process_video(detector, video_path, period, args):
 
 def main():
     parser = argparse.ArgumentParser(description='阶段0 预标注器')
-    parser.add_argument('--conf', type=float, default=0.30,
-                        help='预标注置信度阈值（默认 0.30，宁多勿漏，人工分拣时删）')
+    parser.add_argument('--conf', type=float, default=0.10,
+                        help='置信度阈值（默认 0.10：实测 COCO 对低头吃食姿态只有'
+                             '0.10~0.23，宁多勿漏，误检人工删）')
     parser.add_argument('--nms', type=float, default=0.45,
                         help='NMS IoU 阈值（默认 0.45）')
     parser.add_argument('--interval', type=float, default=2.0,
@@ -172,36 +213,59 @@ def main():
     parser.add_argument('--jpg-quality', type=int, default=90,
                         help='jpg 质量（默认 90）')
     parser.add_argument('--engine', default=DEFAULT_ENGINE,
-                        help='COCO engine 路径')
+                        help='engine 路径（默认 COCO engine）')
+    parser.add_argument('--classes', default=None,
+                        help='逗号分隔类别名，用于自家模型（如 green,blue,mixed）。'
+                             '不指定则用 COCO 80 类且仅保留 bird')
+    parser.add_argument('--clahe', action='store_true',
+                        help='启用 CLAHE 增强（默认关闭；实测会引入背景误检，见文档 R6）')
+    parser.add_argument('--force', action='store_true',
+                        help='忽略 .done 标记，强制重处理所有视频段')
     args = parser.parse_args()
+
+    # --- 模式判定 ---
+    if args.classes:
+        class_names = [c.strip() for c in args.classes.split(',') if c.strip()]
+        args._keep_ids = None          # 保留全部类别
+        args._remap_to_zero = False    # 写原始 class id
+        mode_desc = '专用模型（%d 类: %s）' % (len(class_names), ','.join(class_names))
+    else:
+        class_names = COCO_CLASSES
+        args._keep_ids = set([BIRD_ID])  # 仅保留 bird
+        args._remap_to_zero = True       # 统一写 0
+        mode_desc = 'COCO 预标注（仅 bird → class 0）'
+    args._clahe = make_clahe() if args.clahe else None
 
     if not os.path.isfile(args.engine):
         print('错误: engine 不存在: %s\n'
               '（先运行 scripts/setup_env.sh 完成 ONNX→engine 转换）' % args.engine)
         sys.exit(1)
 
-    # 收集未处理的视频段（period 从目录名继承）
+    # 收集待处理的视频段（period 从目录名继承）
     pending = []
     for period in ('day', 'night'):
-        done_flag_dir = DONE_DIR
         for ext in VIDEO_EXTS:
             for path in sorted(glob.glob(
                     os.path.join(VIDEO_DIR, period, ext))):
                 stem = os.path.splitext(os.path.basename(path))[0]
-                if os.path.exists(os.path.join(done_flag_dir, stem)):
+                if not args.force and os.path.exists(
+                        os.path.join(DONE_DIR, stem)):
                     continue
                 pending.append((path, period))
 
     if not pending:
-        print('无未处理的视频段（dataset/videos/{day,night}/*.mp4 无新增）')
+        print('无未处理的视频段（dataset/videos/{day,night}/ 下没有新增素材）')
+        print('提示: 调参后想重跑请加 --force')
         return
 
     print('载入 engine: %s' % args.engine)
+    print('模式: %s' % mode_desc)
     t0 = time.time()
-    detector = Detector(args.engine, COCO_CLASSES,
+    detector = Detector(args.engine, class_names,
                         conf_th=args.conf, nms_th=args.nms)
-    print('engine 就绪（载入耗时 %.1fs，conf=%.2f nms=%.2f interval=%.1fs）'
-          % (time.time() - t0, args.conf, args.nms, args.interval))
+    print('engine 就绪（载入 %.1fs，conf=%.2f nms=%.2f interval=%.1fs clahe=%s）'
+          % (time.time() - t0, args.conf, args.nms, args.interval,
+             'on' if args.clahe else 'off'))
 
     if not os.path.isdir(DONE_DIR):
         os.makedirs(DONE_DIR)
@@ -218,12 +282,12 @@ def main():
             continue
         sampled, saved = result
         total_saved += saved
-        print('  抽帧 %d，bird 命中保存 %d' % (sampled, saved))
+        print('  抽帧 %d，命中保存 %d' % (sampled, saved))
         # 完整处理结束才写 done 标记（幂等）
         stem = os.path.splitext(os.path.basename(path))[0]
         open(os.path.join(DONE_DIR, stem), 'w').close()
 
-    print('== 完成: %d 个段，共保存 %d 张 bird 命中帧 ==' % (len(pending), total_saved))
+    print('== 完成: %d 个段，共保存 %d 张命中帧 ==' % (len(pending), total_saved))
     for period in ('day', 'night'):
         imgs = glob.glob(os.path.join(RAW_DIR, period, 'images', '*.jpg'))
         print('  dataset/raw/%s/images: %d 张' % (period, len(imgs)))
