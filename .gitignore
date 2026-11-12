@@ -1,0 +1,9 @@
+# 数据资产不入库（视频、图片、标注）
+dataset/
+
+# TensorRT engine 机器绑定，不入库（ONNX 才是源）
+*.engine
+
+# Python
+__pycache__/
+*.pyc
