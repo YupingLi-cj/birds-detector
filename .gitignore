@@ -7,3 +7,6 @@ dataset/
 # Python
 __pycache__/
 *.pyc
+
+# 验收可视化产物
+.verify/

@@ -32,7 +32,7 @@
 - 夜间无照明场景的红外成像（按"晚上开灯"前提设计）
 - 飞行中的连续跟踪（只认"进食位附近"）
 - 快速掠过画面的稳定识别（接受偶尔漏检）
-- 跨摄像头多路扩展（单路 `/dev/video1`）
+- 跨摄像头多路扩展（单路 `/dev/video0`）
 - 喂食器本体控制逻辑（另行讨论）
 
 ## 2. TX2 环境侦察结论（2025-11-12 实测）
@@ -44,7 +44,9 @@
 | Python | 3.6.9 | 装不了新版 ultralytics / onnxruntime；TX2 侧只做薄推理端 |
 | 已有工具 | ffmpeg、GStreamer；OpenCV / PyTorch / TRT Python 绑定均未装 | 需少量 apt 安装 |
 | 资源 | 8GB 内存；eMMC 28GB，可用 18GB | 充足 |
-| 摄像头 | `/dev/video1` 存在；`v4l-utils` 未装，分辨率/FOV 待架好最终角度后确认 | 记入待办 |
+| 摄像头 | **`/dev/video0`** = USB 摄像头（支持 mjpeg/yuyv，最高 2592×1944）；`/dev/video1` = 板载 CSI ov5693（不支持 mjpeg，勿用）；`v4l-utils` 未装，FOV 待架好最终角度后确认 | 记入待办 |
+
+> **修订（2026-11-13 实测）**：原写 `/dev/video1` 有误。插着 USB 摄像头开机时它为 `video0`；`video1` 是 TX2 板载 CSI 摄像头。详见 `docs/phase0-implementation.md` R2。
 
 **核心部署路线**：训练机训练 → 导出 ONNX → TX2 上 `trtexec --fp16` 转 TensorRT engine → TRT 8.2 Python API + 自写 numpy 前后处理推理。
 
@@ -218,7 +220,7 @@ Gate0 框合格率口径：50 张人工看，框与鸟体基本贴合（IoU≥0.
 | # | 事项 | 触发时机 |
 |---|---|---|
 | 1 | 训练机显卡型号 / 驱动 / CUDA 环境确认（`nvidia-smi`） | 开始训练前 |
-| 2 | 摄像头最终角度架设 + `v4l-utils` 安装 + 分辨率/FOV/格式确认（`v4l2-ctl --all`） | 开始采集前 |
+| 2 | 摄像头最终角度架设 + 分辨率/FOV 确认（`v4l2-ctl --all`） | 开始采集前 |
 | 3 | 白天/夜间两套曝光/白平衡参数值实测 | 摄像头定角度后 |
 | 4 | 参数切换时机（定时 cron vs 人工 vs 光照自适应） | 同上 |
 | 5 | NTP（TX2 无 RTC，重启时钟归零） | B 模式上线前 |

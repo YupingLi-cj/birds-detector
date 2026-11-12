@@ -23,6 +23,7 @@ import argparse
 import glob
 import io
 import os
+import subprocess
 import sys
 import time
 
@@ -59,10 +60,38 @@ COCO_CLASSES = [
 ]
 BIRD_ID = COCO_CLASSES.index('bird')  # 14
 
+# 支持的视频容器（record.sh 产出 .mp4；手动录制常为 .mkv/.avi）
+VIDEO_EXTS = ('*.mp4', '*.mkv', '*.avi', '*.mov')
+
 VIDEO_DIR = os.path.join(BASE_DIR, 'dataset', 'videos')
 RAW_DIR = os.path.join(BASE_DIR, 'dataset', 'raw')
 DONE_DIR = os.path.join(VIDEO_DIR, '.done')
 DEFAULT_ENGINE = os.path.join(BASE_DIR, 'models', 'yolov8n_coco.engine')
+
+
+def probe_real_fps(video_path):
+    """用 ffprobe 探测真实帧率。返回 (real_fps, duration_sec)，失败返回 (None, None)。
+
+    实测问题（2026-11-13）: USB 摄像头低光下自动降帧，实际输出 ~15.8fps，
+    但 mkv 容器时间戳按 30fps 标记。cv2 的 CAP_PROP_FPS / FRAME_COUNT
+    均来自容器元数据，按它算时间轴会使抽帧间隔翻倍（2s → 4s）。
+    改用 ffprobe 的 duration + packet 数计算（不解码，速度快且准确）。
+    """
+    try:
+        dur = subprocess.check_output(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'csv=p=0', video_path], stderr=subprocess.STDOUT)
+        duration = float(dur.strip().decode('utf-8').strip())
+        pk = subprocess.check_output(
+            ['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+             '-count_packets', '-show_entries', 'stream=nb_read_packets',
+             '-of', 'csv=p=0', video_path], stderr=subprocess.STDOUT)
+        packets = int(pk.strip().decode('utf-8').strip())
+        if duration > 0 and packets > 0:
+            return packets / duration, duration
+    except (subprocess.CalledProcessError, ValueError, OSError):
+        pass
+    return None, None
 
 
 def process_video(detector, video_path, period, args):
@@ -79,10 +108,15 @@ def process_video(detector, video_path, period, args):
     if not cap.isOpened():
         print('  [跳过] 无法打开（可能损坏）: %s' % video_path)
         return None
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    if not fps or fps <= 0 or fps != fps:  # NaN/0 防护
-        fps = 30.0
-        print('  [注意] FPS 元数据异常，按 30fps 处理')
+
+    fps, duration = probe_real_fps(video_path)
+    if fps:
+        print('  真实帧率 %.2f fps，时长 %.1f s' % (fps, duration))
+    else:
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps or fps <= 0 or fps != fps:  # NaN/0 防护
+            fps = 30.0
+        print('  [警告] ffprobe 探测失败，回退 cv2 fps=%.1f（时间轴可能不准）' % fps)
 
     sampled = 0
     saved = 0
@@ -150,12 +184,13 @@ def main():
     pending = []
     for period in ('day', 'night'):
         done_flag_dir = DONE_DIR
-        for path in sorted(glob.glob(
-                os.path.join(VIDEO_DIR, period, '*.mp4'))):
-            stem = os.path.splitext(os.path.basename(path))[0]
-            if os.path.exists(os.path.join(done_flag_dir, stem)):
-                continue
-            pending.append((path, period))
+        for ext in VIDEO_EXTS:
+            for path in sorted(glob.glob(
+                    os.path.join(VIDEO_DIR, period, ext))):
+                stem = os.path.splitext(os.path.basename(path))[0]
+                if os.path.exists(os.path.join(done_flag_dir, stem)):
+                    continue
+                pending.append((path, period))
 
     if not pending:
         print('无未处理的视频段（dataset/videos/{day,night}/*.mp4 无新增）')
