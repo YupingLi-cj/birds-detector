@@ -22,8 +22,8 @@ from __future__ import print_function
 import numpy as np
 import cv2
 import tensorrt as trt
-import pycuda.driver as cuda
-import pycuda.autoinit  # noqa: F401  # 进程级 CUDA context 初始化
+
+from .cuda_mem import DeviceMemory  # ctypes 替代 pycuda（arm64 无包，见 cuda_mem.py 头注）
 
 
 class Detector(object):
@@ -80,8 +80,8 @@ class Detector(object):
                                % (self.num_classes, len(self.class_names)))
 
         # 显存分配 + binding 表（fp16 flag 只影响内部层，IO binding 保持 float32）
-        self.d_input = cuda.mem_alloc(int(np.prod(in_shape)) * 4)
-        self.d_output = cuda.mem_alloc(int(np.prod(out_shape)) * 4)
+        self.d_input = DeviceMemory(int(np.prod(in_shape)) * 4)
+        self.d_output = DeviceMemory(int(np.prod(out_shape)) * 4)
         self.bindings = [None] * self.engine.num_bindings
         self.bindings[self.input_idx] = int(self.d_input)
         self.bindings[self.output_idx] = int(self.d_output)
@@ -209,11 +209,11 @@ class Detector(object):
         canvas, scale, pad_x, pad_y = self._letterbox(frame_bgr)
         inp = self._preprocess(canvas)
 
-        cuda.memcpy_htod(self.d_input, inp)
+        self.d_input.copy_from_host(inp)
         ok = self.context.execute_v2(self.bindings)
         if not ok:
             raise RuntimeError('TRT execute_v2 执行失败')
-        cuda.memcpy_dtoh(self._output_host, self.d_output)
+        self.d_output.copy_to_host(self._output_host)
 
         return self._postprocess(self._output_host, scale, pad_x, pad_y,
                                  frame_bgr.shape[:2])

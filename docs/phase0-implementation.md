@@ -44,7 +44,7 @@ birds_detector/
 
 - 接口：`Detector(engine_path, class_names, conf_th, nms_th).infer(frame_bgr) → [{cls, name, conf, box}]`
 - 流程：letterbox（灰边填充保比例，640×640）→ TRT `execute_v2` → numpy 解码 `[1,84,8400]` 输出 + 自写逐类 NMS
-- 依赖：`tensorrt`(8.2) / `pycuda`(显存分配) / `cv2` / `numpy`，全部来自 apt
+- 依赖：`tensorrt`(8.2) / `cv2` / `numpy`（apt）+ **`detector/cuda_mem.py`**（ctypes 直调 libcuda 做显存分配，替代 pycuda——实测 bionic arm64 无 python3-pycuda 包、无 pip3，见 cuda_mem.py 头注）
 - 兼容 Python 3.6 / numpy 1.13 / cv2 3.2（apt 提供的版本）
 - COCO 预标注时传 COCO 80 类名；阶段 2 上线时传 3 类名——同一份代码
 
@@ -109,7 +109,9 @@ birds_detector/
 
 ```
 apt: nvidia-tensorrt（含 trtexec + python3-libnvinfer 8.2.1）
-     python3-opencv  python3-pycuda  v4l-utils  systemd-timesyncd(NTP)
+     python3-opencv  v4l-utils
+     （注：python3-pycuda 在 bionic arm64 无包 → 自写 ctypes 版 detector/cuda_mem.py；
+      systemd-timesyncd 内嵌于 systemd 237 主包，实测已 active，NTP 已同步）
 转换: trtexec --onnx=models/yolov8n.onnx --saveEngine=models/yolov8n_coco.engine --fp16
 ```
 
