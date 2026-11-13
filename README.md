@@ -24,7 +24,8 @@ Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计�
 nas                                        # 挂载 NAS 素材盘（录制前必须先做）
 ./collect/record.sh --period day           # 有人值守连续录制，Ctrl-C 停
 python3 collect/autorecord.py --period day --hours 4   # 无人值守事件录制（tmux 前台）
-python3 collect/preannotate.py             # 抽帧 + COCO 预标注 → dataset/raw/
+python3 collect/preannotate.py             # ROI 裁图预标注 → dataset/raw_roi/
+python3 collect/preannotate.py --out-dir ~/nas/dataset/raw_roi   # 产物写 NAS（Mac 直接标注）
 ./scripts/setup_env.sh                     # 环境安装 + ONNX→engine（首次）
 ```
 
@@ -32,4 +33,5 @@ python3 collect/preannotate.py             # 抽帧 + COCO 预标注 → dataset
 
 - `dataset/` 与 `*.engine` 不入库（见 `.gitignore`），`models/*.onnx` 作为资产入库备份
 - 原始视频在 NAS（`~/nas/videos`），经 `dataset/raw/videos` 软链入项目
-- 抽帧图与标注留本地 eMMC：`dataset/raw/{day,night}/{images,labels}/`
+- 预标注产物：`dataset/raw_roi/{day,night}/{images,labels}/`（ROI 裁剪图 962×701，可直接拖 makesense.ai）
+- 旧全图模式产物在 `dataset/raw/`（坐标体系不同，勿与新产物混用）
