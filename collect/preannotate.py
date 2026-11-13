@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """C1b 预标注器 —— 视频段 → 检测推理 → 抽帧 → 原图 + YOLO txt 归档
 
-扫描 dataset/videos/{day,night}/ 下未处理（无 .done 标记）的视频段：
+扫描 dataset/raw/videos/{day,night}/ 下未处理（无 .done 标记）的视频段：
     每 MIN_INTERVAL 秒抽一帧 → Detector 推理 → 命中目标类别的帧保存 jpg + 同名 txt
 
 两种工作模式（渐进式 bootstrap，见实现文档 R4）:
@@ -16,7 +16,7 @@
     dataset/raw/{period}/images/{视频段stem}_{帧毫秒}.jpg
     dataset/raw/{period}/labels/{同stem}.txt
 
-幂等: 段处理完整结束才写 dataset/videos/.done/{stem}；
+幂等: 段处理完整结束才写 dataset/raw/videos/.done/{stem}；
       中断的段无 .done 标记，重跑时从头覆盖写同名帧文件，无重复产出风险。
       --force 可忽略 .done 强制重处理（调参后重跑用）。
 
@@ -49,8 +49,10 @@ import cv2
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from detector.core import Detector  # noqa: E402
+import fscheck                      # noqa: E402
 
 # COCO 80 类（标准顺序，id=14 为 bird）
 COCO_CLASSES = [
@@ -73,61 +75,11 @@ BIRD_ID = COCO_CLASSES.index('bird')  # 14
 # 支持的视频容器（record.sh 产出 .mp4；手动录制常为 .mkv/.avi）
 VIDEO_EXTS = ('*.mp4', '*.mkv', '*.avi', '*.mov')
 
-VIDEO_DIR = os.path.join(BASE_DIR, 'dataset', 'videos')
+VIDEO_DIR = os.path.join(BASE_DIR, 'dataset', 'raw', 'videos')
 RAW_DIR = os.path.join(BASE_DIR, 'dataset', 'raw')
 DONE_DIR = os.path.join(VIDEO_DIR, '.done')
 DEFAULT_ENGINE = os.path.join(BASE_DIR, 'models', 'yolov8n_coco.engine')
 DEFAULT_CLASSES_3 = 'green,blue,mixed'
-
-
-NET_FS = ('fuse', 'nfs', 'cifs', 'smb', '9p')
-
-
-def mount_fstype(path):
-    """返回覆盖 path 的挂载点文件系统类型（/proc/mounts 最长前缀匹配）。"""
-    best_len, fstype = -1, ''
-    try:
-        with open('/proc/mounts') as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                mp = parts[1].replace('\\040', ' ')
-                if path == mp or path.startswith(mp.rstrip('/') + '/'):
-                    if len(mp) > best_len:
-                        best_len, fstype = len(mp), parts[2]
-    except IOError:
-        return ''
-    return fstype
-
-
-def check_video_dir(allow_local):
-    """素材库体检：dataset/videos 指向 NAS 时，未挂载必须拒绝跑（见 docs/storage.md）。
-
-    未挂载时软链断链，放任下去会读/写本机 eMMC 上的同名目录，录到错地方。
-    """
-    if not os.path.isdir(VIDEO_DIR):
-        print('错误: 素材库目录不可访问: %s' % VIDEO_DIR)
-        if os.path.islink(VIDEO_DIR):
-            print('  dataset/videos 是软链 -> %s' % os.readlink(VIDEO_DIR))
-            print('  目标不存在 = 素材盘未挂载（或挂载已失效）')
-        print('  处理: 先挂载素材盘（nas / nas status），再重试；说明见 docs/storage.md')
-        sys.exit(1)
-    if not os.path.islink(VIDEO_DIR):
-        return                    # 普通本地目录，不管
-
-    real = os.path.realpath(VIDEO_DIR)
-    fstype = mount_fstype(real)
-    if fstype.startswith(NET_FS):
-        return
-    if not allow_local:
-        print('错误: 素材库落盘位置不在网络挂载上，拒绝运行')
-        print('  软链: %s -> %s' % (VIDEO_DIR, os.readlink(VIDEO_DIR)))
-        print('  实际: %s  (fstype=%s)' % (real, fstype or 'unknown'))
-        print('  可能原因: NAS 未挂载，~/nas 只是本地空目录')
-        print('  处理: 先 nas 挂载并确认 nas status 正常；确实要读本地盘加 --allow-local')
-        sys.exit(1)
-    print('警告: --allow-local 已启用，素材库读自本地盘 %s' % real)
 
 
 def make_clahe():
@@ -275,7 +227,8 @@ def main():
                         help='允许素材库落在本地盘（默认拒绝，防止 NAS 未挂载时读错目录）')
     args = parser.parse_args()
 
-    check_video_dir(args.allow_local)
+    if not fscheck.check_video_dir(VIDEO_DIR, args.allow_local):
+        sys.exit(1)
 
     # --- 模式判定 ---
     if args.classes:
@@ -302,13 +255,20 @@ def main():
             for path in sorted(glob.glob(
                     os.path.join(VIDEO_DIR, period, ext))):
                 stem = os.path.splitext(os.path.basename(path))[0]
+                try:
+                    if time.time() - os.path.getmtime(path) < 10.0:
+                        print('[跳过] 文件刚写入/可能正在录制: %s'
+                              % os.path.basename(path))
+                        continue
+                except OSError:
+                    pass
                 if not args.force and os.path.exists(
                         os.path.join(DONE_DIR, stem)):
                     continue
                 pending.append((path, period))
 
     if not pending:
-        print('无未处理的视频段（dataset/videos/{day,night}/ 下没有新增素材）')
+        print('无未处理的视频段（dataset/raw/videos/{day,night}/ 下没有新增素材）')
         print('提示: 调参后想重跑请加 --force')
         return
 
