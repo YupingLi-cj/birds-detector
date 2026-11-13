@@ -19,14 +19,15 @@
 | 挂载参数 | `--vfs-cache-mode writes --vfs-cache-max-size 2G --dir-cache-time 10s` |
 | 日志 | `~/.cache/rclone/nas.log` |
 
-**为什么素材必须外挂**：TX2 的 eMMC 只有 28GB、可用约 13GB。录制实测 1.46 Mbps，约 **0.66 GB/小时**；阶段 0 采集 1~2 周零碎时间，累计几十 GB 起，本地盘必然写满（`design.md §5.2` 的"磁盘写满"风险项）。
+**为什么素材必须外挂**：TX2 的 eMMC 只有 28GB、可用约 13GB。夜间低细节画面 H.264 实测 1.46 Mbps（约 0.66 GB/小时），但**白天码率高得多**：连续录制 H.264 10.8~12.8 Mbps（约 5.4 GB/小时，2026-11-13 今早 4 段实测），自动事件录制用 MJPG 约 18 Mbps（约 8 GB/小时，P1 实测）。阶段 0 采集 1~2 周零碎时间，本地盘必然写满（`design.md §5.2` 的"磁盘写满"风险项）。
 
 ## 2. 目录布局
 
 ```
 NAS（~/nas）
 └── videos/
-    ├── day/                # C1a 录制产出：{period}_%Y%m%d_%H%M%S.mp4
+    ├── day/                # C1a: {period}_%Y%m%d_%H%M%S.mp4（连续录制）
+    │                       # C1c: {period}_%Y%m%d_%H%M%S_ev.avi（事件录制）
     ├── night/
     └── .done/              # C1b 幂等标记（段处理完成才写）
 
@@ -72,6 +73,8 @@ rclone mount nas:bird "$HOME/nas" \
 
 `--vfs-cache-mode writes` 意味着写入先落本地缓存，**文件关闭时才上传**，缓存上限 2GB。实测单个视频段 40~66MB（10 分钟 1080p crf23），远低于上限，因此 ffmpeg `-f segment` 边录边收回尾的 mp4 是安全的。
 
+C1c 的 MJPG 事件文件更大：约 2.2MB/s（18Mbps），程序按 **500MB / 180s** 切分（180s 实际约 400MB），峰值 = 当前文件 400MB + 上传中 400MB ≈ 800MB，留一半余量。单个 1.5GB 的事件文件就会顶满 2GB 缓存，因此不能省掉切分逻辑。
+
 代价：**最后一个未关闭的段可能只在本地缓存里**。断网/断电会丢当前段（不是已关闭的段）。录制结束务必让 ffmpeg 正常收尾（Ctrl-C，不要 `kill -9`）。
 
 ## 4. 排障
@@ -80,7 +83,7 @@ rclone mount nas:bird "$HOME/nas" \
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `素材库目录不可访问` / `dataset/videos` 软链目标不存在 | NAS 未挂载，或挂载已失效（dead FUSE） | `nas`；仍失败看 `nas status` 与 `~/.cache/rclone/nas.log` |
+| `素材库目录不可访问` / `dataset/raw/videos` 软链目标不存在 | NAS 未挂载，或挂载已失效（dead FUSE） | `nas`；仍失败看 `nas status` 与 `~/.cache/rclone/nas.log` |
 | `素材库落盘位置不在网络挂载上`（fstype=ext4/unknown） | `~/nas` 只是本机目录 —— 曾在本机创建过 `videos/`，或压根没挂 | `nas` 挂载后重试；见下方"本地残留目录" |
 | `nas status` 报"挂载点存在但连接已失效" | 网络中断留下 dead FUSE | `nas umount`（脚本会 lazy 卸载）后 `nas` |
 | 挂载失败 | NAS 未开机/网线/凭据/`rclone.conf` 缺失 | 脚本会打印 rclone 日志尾部；先确认 `ping <NAS_IP>` |
@@ -88,7 +91,7 @@ rclone mount nas:bird "$HOME/nas" \
 
 ### 本地残留目录（最容易踩的坑）
 
-NAS 未挂载时，`~/nas` 就是一个普通本地目录。此时 `mkdir dataset/videos/day` 会在 **eMMC** 上真的建出 `~/nas/videos/day`，录像写进去、占满系统盘，而且**挂载后被 NAS 内容遮挡，`ls` 完全看不见**。
+NAS 未挂载时，`~/nas` 就是一个普通本地目录。此时 `mkdir dataset/raw/videos/day` 会在 **eMMC** 上真的建出 `~/nas/videos/day`，录像写进去、占满系统盘，而且**挂载后被 NAS 内容遮挡，`ls` 完全看不见**。
 
 检查是否存在残留（先卸载，再看本地目录占用）：
 
@@ -105,14 +108,15 @@ nas
 - **NAS 是原始素材的唯一副本，且无冗余**。927G 单盘，坏了素材就没了；而"鸟在某个姿态下的画面"不可重演，补采只能补到相似样本。这是当前最大的单点风险。
 - **冷备触发条件**：进入正式批量采集（日累计 > 20GB，或 Gate 1 前）。做法（届时再定）：NAS 侧 RAID/快照或外接盘离线第二份。原则同 `.gitignore`：数据资产不入 git。
 - **不做自动重连重录**：目前断网 = 当前段丢失，不自动补录。如果夜拍无人值守成为常态，再考虑（`design.md §7` 待办）。
-- **不删已处理原始视频**：`design.md §4 C1` 明确素材库长期保存，用于将来补难例/换检测器重挖。660G 可用按 0.66GB/h 折算约 1000 小时，够用；到 80% 水位再议归档策略。
-- **容量水位**：`record.sh` 起录前检查**实际输出目录**所在盘剩余 > 2GB（2026-11-13 修正，原先查的是项目盘，查错了对象）。
+- **不删已处理原始视频**：`design.md §4 C1` 明确素材库长期保存，用于将来补难例/换检测器重挖。660G 可用按白天连续录制 5.4GB/h 折算约 120 小时；自动事件录制（MJPG 8GB/h，按鸟在 1/3 时间算约 2.7GB/h）约 240 小时。到 80% 水位再议归档策略。
+- **容量水位**：`record.sh` 起录前检查**实际输出目录**所在盘剩余 > 2GB；`autorecord.py` 启动要求 > 10GB、运行中低于 2GB 即停（2026-11-13 修正，原先查的是项目盘）。
 
 ## 6. 代码绑定点
 
 | 位置 | 作用 |
 |---|---|
 | `~/bin/nas`（仓库外） | 挂载/卸载/状态脚本；**唯一副本，改就在这里改** |
-| `collect/record.sh` → `check_storage()` | 起录前检查软链目标可达 + 落在 fuse/nfs/cifs 上；`df` 查实际输出目录 |
-| `collect/preannotate.py` → `check_video_dir()` | 跑批前同样的检查（读错目录会产出脏标注） |
-| 两者均支持 `--allow-local` | 显式确认写/读本地盘时使用 |
+| `collect/fscheck.py` | Python 侧落盘检查公共模块：`mount_fstype` / `check_video_dir` / `check_free_space`；`preannotate.py` 与 `autorecord.py` 共用 |
+| `collect/record.sh` → `check_storage()` | bash 等价实现：起录前检查软链目标可达 + 落在网络挂载上；`df` 查实际输出目录 |
+| `collect/preannotate.py`、`collect/autorecord.py` → `fscheck.check_video_dir()` | 跑批/自动录制前同样的检查（读错目录会产出脏标注） |
+| 三者均支持 `--allow-local` | 显式确认写/读本地盘时使用 |

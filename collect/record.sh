@@ -11,7 +11,7 @@
 #   --device PATH    摄像头设备（默认 /dev/video0）
 #   --allow-local    允许素材库落在本地盘（默认拒绝，见下）
 #
-# 存储（2026-11-13 起）: dataset/videos 是指向 NAS ~/nas/videos 的软链。
+# 存储（2026-11-13 起）: dataset/raw/videos 是指向 NAS ~/nas/videos 的软链。
 #   素材盘未挂载时软链断链，若不管就会在本机 eMMC（28GB 系统盘）上建目录
 #   把录像写进去 —— 因此起录前强制检查素材库落盘位置，未挂载即拒绝。
 #   细节与排障见 docs/storage.md。
@@ -19,7 +19,7 @@
 # 设备号注意（2026-11-13 实测）: 插着 USB 摄像头开机时它是 /dev/video0；
 #   /dev/video1 是 TX2 板载 CSI 摄像头（ov5693，不支持 mjpeg，本方案不用）。
 #
-# 产出: dataset/videos/{period}/{period}_%Y%m%d_%H%M%S.mp4（每段以起录时刻命名，
+# 产出: dataset/raw/videos/{period}/{period}_%Y%m%d_%H%M%S.mp4（每段以起录时刻命名，
 #       每 10 分钟自动分段）
 
 set -e
@@ -32,7 +32,7 @@ SEGMENT_SEC=600
 MIN_FREE_MB=2048
 ALLOW_LOCAL=0
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-VIDEO_DIR="$BASE_DIR/dataset/videos"
+VIDEO_DIR="$BASE_DIR/dataset/raw/videos"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -65,13 +65,13 @@ storage_fstype() {
         END { print type }' /proc/mounts
 }
 
-# 素材库落盘体检：dataset/videos 指向 NAS 时，未挂载必须拒绝起录，
+# 素材库落盘体检：dataset/raw/videos 指向 NAS 时，未挂载必须拒绝起录，
 # 否则 mkdir 会在本机新建 ~/nas/videos 把录像写进 28GB 系统盘。
 check_storage() {
     if [ ! -d "$VIDEO_DIR" ]; then
         echo "错误: 素材库目录不可访问: $VIDEO_DIR"
         if [ -L "$VIDEO_DIR" ]; then
-            echo "  dataset/videos 是软链 -> $(readlink "$VIDEO_DIR")"
+            echo "  dataset/raw/videos 是软链 -> $(readlink "$VIDEO_DIR")"
             echo "  目标不存在 = 素材盘未挂载（或挂载已失效）"
         fi
         echo "  处理: 先挂载素材盘（nas   或   nas status 查看状态），再重试"

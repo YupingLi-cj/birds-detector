@@ -20,8 +20,10 @@
 ```
 birds_detector/
 ├── collect/
-│   ├── record.sh            # C1a 录制器（bash + ffmpeg）
-│   └── preannotate.py       # C1b 预标注器（读视频段→COCO推理→抽帧归档）
+│   ├── record.sh            # C1a 录制器（bash + ffmpeg，连续录制）
+│   ├── preannotate.py       # C1b 预标注器（读视频段→COCO推理→抽帧归档）
+│   ├── autorecord.py        # C1c 自动事件录制器（检测到鸟才写 MJPG AVI）
+│   └── fscheck.py           # 素材库落盘检查（preannotate/autorecord 共用）
 ├── detector/
 │   └── core.py              # C2 推理器核心：Detector 类（阶段2复用）
 ├── scripts/
@@ -29,15 +31,17 @@ birds_detector/
 ├── models/
 │   └── yolov8n.onnx         # COCO 预训练模型（用户提供）
 ├── dataset/
-│   ├── videos/{day,night}/  # **软链** → ~/nas/videos（NAS，见 docs/storage.md）
-│   │                        # 段命名 {period}_%Y%m%d_%H%M%S.mp4（段起录时刻）
-│   └── raw/{day,night}/
-│       ├── images/          # 抽出的 jpg，命名 {视频段stem}_{帧毫秒}.jpg
-│       └── labels/          # 同名 txt（YOLO 格式，class 全部写 0=bird）
+│   └── raw/
+│       ├── videos/{day,night}/  # **软链** → ~/nas/videos（NAS，见 docs/storage.md）
+│       │                        # 连续: {period}_%Y%m%d_%H%M%S.mp4
+│       │                        # 事件: {period}_%Y%m%d_%H%M%S_ev.avi
+│       └── {day,night}/
+│           ├── images/          # 抽出的 jpg，命名 {视频段stem}_{帧毫秒}.jpg
+│           └── labels/          # 同名 txt（YOLO 格式，class 全部写 0=bird）
 └── .gitignore               # dataset/、*.engine 不入库；models/*.onnx 入库作资产备份
 ```
 
-`dataset/videos` 是**指向 NAS 的软链**（`~/nas/videos`），2026-11-13 引入（eMMC 可用仅 13GB 撑不住阶段 0 采集量）。抽帧图仍留本地 eMMC。挂载、排障、风险见 `docs/storage.md`。
+`dataset/raw/videos` 是**指向 NAS 的软链**（`~/nas/videos`），2026-11-13 引入（eMMC 可用仅 13GB 撑不住阶段 0 采集量）。抽帧图仍留本地 eMMC。挂载、排障、风险见 `docs/storage.md`。
 
 与上游文档的差异说明：上游写"原图+txt 按 day/night 归档"，实现细分为 `images/` + `labels/` 平行子目录——makesense.ai 导入时正好分别拖两个文件夹。
 
@@ -60,11 +64,21 @@ birds_detector/
 
 ### C1b · `collect/preannotate.py`
 
-- 用法：`python3 collect/preannotate.py`（自动扫 `dataset/videos/` 未处理段，period 从目录名继承）
+- 用法：`python3 collect/preannotate.py`（自动扫 `dataset/raw/videos/` 未处理段，period 从目录名继承）
 - 每 ≥2.0s 抽一帧 → COCO 推理 → 命中 bird（COCO class 14）→ 存 jpg（quality 90）+ 同名 txt
-- **幂等**：`dataset/videos/.done/{stem}` 标记文件，段处理完整结束才写；中断的段重跑从头覆盖，安全
+- **幂等**：`dataset/raw/videos/.done/{stem}` 标记文件，段处理完整结束才写；中断的段重跑从头覆盖，安全
 - 启动前同样的素材库落盘检查（`check_video_dir`，见 R8）：读错目录会产出脏标注，同样硬退出；`--allow-local` 可放行
 - 结束打印统计：各段抽帧数、bird 命中数
+
+### C1c · `collect/autorecord.py`
+
+- 定位：白天无人值守自动采集；**检测到鸟才写盘**，无鸟不占存储
+- 用法：`python3 collect/autorecord.py --period day --hours 4`（tmux 前台）
+- 检测：复用 C2 `Detector` + COCO engine，每 0.5s 一帧，只认 bird；触发阈值 **0.05**（低于预标注的 0.10，优先保召回）
+- 录制：MJPG AVI（不编码 H.264），最少 10s；最后一次命中后 3s 无鸟才停；单文件 500MB/180s 切 part
+- 产物：`dataset/raw/videos/{period}/{period}_%Y%m%d_%H%M%S_ev.avi`
+- 前置检查：`collect/fscheck.py`（与 C1b 共用；C1a 为 bash 等价实现）
+- 详细设计、参数、实测与限制见 [`docs/autorecord.md`](autorecord.md)
 
 ## 3. 关键参数（默认值可配）
 
@@ -77,12 +91,16 @@ birds_detector/
 | 预标注 conf | **0.10**（≠上线的 0.5） | 宁多勿漏：实测 COCO 对低头吃食姿态只有 0.10~0.23（见 R4），原定 0.30 会漏掉多数帧 |
 | 预标注 NMS | 0.45 | YOLO 默认值 |
 | 抽帧间隔 | 2.0s | 上游定稿口径 |
+| 自动录制触发 conf | **0.05** | 触发优先召回；误触发只多录一段，漏检丢不可重演素材（`autorecord.md §3`） |
+| 自动录制切文件 | 500MB / 180s | AVI 2GB 上限 + rclone 2GB 写缓存约束 |
 
 ## 4. 数据流（一次完整使用）
 
 ```
-用户: ./collect/record.sh --period day        # 鸟在时录，Ctrl-C 停
- →  dataset/videos/day/day_20261112_1700.mp4 ...
+用户: ./collect/record.sh --period day        # 有人值守连续录，Ctrl-C 停
+ →  dataset/raw/videos/day/day_20261112_1700.mp4 ...
+或:   python3 collect/autorecord.py --period day --hours 4   # 无人值守，有鸟才写
+ →  dataset/raw/videos/day/day_..._ev.avi
 用户: python3 collect/preannotate.py          # 离线跑
  →  dataset/raw/day/images/*.jpg + labels/*.txt
 用户: 拖 makesense.ai → bird 改 green/blue/mixed → 导出（C3，不在本次范围）
@@ -111,6 +129,8 @@ birds_detector/
 | T4 | 录制 | 录 1 分钟 → ffprobe 校验时长/分辨率/帧率 |
 | T5 | 端到端 | 录 1 分钟（鸟在画面）→ 预标注产出 jpg+txt → 抽查 5 张框贴合 |
 | T6 | 幂等 | 重跑 preannotate 零重复产出 |
+
+自动事件录制（C1c）的 P1 编码原型、P2 阈值标定、T1~T11 功能验收见 [`docs/autorecord.md §7`](autorecord.md)，已通过（T3 鸟短暂出现、T9 物理拔插待现场补验）。
 
 ## 7. 环境安装清单
 
@@ -255,3 +275,21 @@ eMMC 可用仅 13GB，按实测 1.46Mbps（≈0.66GB/小时）撑不住阶段 0 
 rclone `--vfs-cache-mode writes` 的 2GB 写缓存 vs 单段 40~66MB：余量充足，ffmpeg 分段写 mp4 安全；代价是**未关闭的尾段可能只在本地缓存**，录制务必 Ctrl-C 正常收尾（`storage.md §3`）。
 
 **挂载脚本不进仓库**：`~/bin/nas` 是个人运维工具，与 `rclone`/`ffmpeg` 同层级的外部依赖，不是项目交付物。放进仓库会变成两份副本互相漂移（改了一份另一份还是旧行为），而用软链反向安装又使日常命令反向依赖仓库目录。仓库只负责**检查**素材盘是否可用（`check_storage` / `check_video_dir`），**挂载**本身由环境提供；核心命令已写入 `storage.md §3`，脚本丢失可据以重建。
+
+---
+
+## R9 · 自动事件录制 C1c 与素材路径修正（2026-11-13）
+
+**发现的上下文不一致（已修复）**：`storage.md`/`README` 与实际软链是 `dataset/raw/videos`，但 `record.sh`、`preannotate.py` 里写的是 `dataset/videos`。按 storage.md 建软链后两个旧脚本找不到素材（今早素材是手动录的，没暴露）。三处代码统一为 `dataset/raw/videos`，相关文档同步；Python 侧的落盘检查抽到 `collect/fscheck.py`，C1b/C1c 共用；C1a 保留 bash 等价实现。
+
+**P1 编码原型**（60s）：实际读 14.95fps（驱动协商 30fps 但内容 15fps，同 R3）；写 14.89fps；文件 18.1Mbps；CPU 2.10 核 / 50°C；ffprobe 59.6s vs 墙钟 60.1s（0.8%）。
+
+**P2 阈值标定**：今早 4 段 134s，0.5s 采样。conf 0.05 命中帧 65.3/83.8/57.9/4.4%；0.10 命中 45.3/77.9/40.4/4.4%。0.04~0.08 低分帧逐张看图，框均落在低头吃食的鸟身上，无蓝盆误检（CLAHE 关闭）。定 0.05。
+
+**端到端**：事件 AVI 38.3s / 563 帧 / 85MB；preannotate 抽 19 帧命中 14；今早 4 段新增 43 张，night 既有 16 张不变。切文件、SIGINT 收尾、NAS 卸载拒绝（rc=1）均验证通过。
+
+**已知限制**：单线程 + NAS FUSE 写入，实测处理 10~13fps，靠墙钟补帧保持时间轴（补帧 12~26%），快速动作略顿；不做 pre-roll；崩溃残缺少 AVI 索引。优化后手见 `docs/autorecord.md §8`。
+
+**环境**：tmux 2.6 已安装（`sudo apt-get install tmux`），用于前台托管几小时的采集会话。
+
+**新增文件**：`collect/autorecord.py`、`collect/fscheck.py`、`docs/autorecord.md`。
