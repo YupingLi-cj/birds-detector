@@ -29,12 +29,15 @@ birds_detector/
 ├── models/
 │   └── yolov8n.onnx         # COCO 预训练模型（用户提供）
 ├── dataset/
-│   ├── videos/{day,night}/  # 原始视频段，命名 {period}_%Y%m%d_%H%M%S.mp4（段起录时刻）
+│   ├── videos/{day,night}/  # **软链** → ~/nas/videos（NAS，见 docs/storage.md）
+│   │                        # 段命名 {period}_%Y%m%d_%H%M%S.mp4（段起录时刻）
 │   └── raw/{day,night}/
 │       ├── images/          # 抽出的 jpg，命名 {视频段stem}_{帧毫秒}.jpg
 │       └── labels/          # 同名 txt（YOLO 格式，class 全部写 0=bird）
 └── .gitignore               # dataset/、*.engine 不入库；models/*.onnx 入库作资产备份
 ```
+
+`dataset/videos` 是**指向 NAS 的软链**（`~/nas/videos`），2026-11-13 引入（eMMC 可用仅 13GB 撑不住阶段 0 采集量）。抽帧图仍留本地 eMMC。挂载、排障、风险见 `docs/storage.md`。
 
 与上游文档的差异说明：上游写"原图+txt 按 day/night 归档"，实现细分为 `images/` + `labels/` 平行子目录——makesense.ai 导入时正好分别拖两个文件夹。
 
@@ -52,13 +55,15 @@ birds_detector/
 
 - 用法：`./collect/record.sh --period day [--minutes N]`，Ctrl-C 随时停
 - ffmpeg：mjpeg 输入 1080p → x264 软编；**10 分钟自动分段**（`-f segment -segment_time 600`），`-strftime` 按段起录时刻命名
-- 起录前检查：摄像头设备存在、磁盘剩余 > 2GB，不满足即拒绝并明确报错
+- 起录前检查：摄像头设备存在、**素材库落盘位置可用**（软链目标可达且落在网络挂载上，见 R8）、**实际输出目录**剩余 > 2GB；不满足即拒绝并明确报错
+- 素材库落盘检查是硬门禁：未挂载时 `mkdir` 会在本机 eMMC 建出 `~/nas/videos` 并把录像写进去（挂载后还被遮挡看不见）。确实要写本地盘加 `--allow-local`
 
 ### C1b · `collect/preannotate.py`
 
 - 用法：`python3 collect/preannotate.py`（自动扫 `dataset/videos/` 未处理段，period 从目录名继承）
 - 每 ≥2.0s 抽一帧 → COCO 推理 → 命中 bird（COCO class 14）→ 存 jpg（quality 90）+ 同名 txt
 - **幂等**：`dataset/videos/.done/{stem}` 标记文件，段处理完整结束才写；中断的段重跑从头覆盖，安全
+- 启动前同样的素材库落盘检查（`check_video_dir`，见 R8）：读错目录会产出脏标注，同样硬退出；`--allow-local` 可放行
 - 结束打印统计：各段抽帧数、bird 命中数
 
 ## 3. 关键参数（默认值可配）
@@ -88,7 +93,9 @@ birds_detector/
 | 异常 | 行为 |
 |---|---|
 | 摄像头不存在/被占用 | 起录即失败退出，明确报错 |
-| 磁盘 < 2GB | 拒绝起录并提示 |
+| 磁盘 < 2GB | 拒绝起录并提示（查的是**实际输出目录**所在盘，不是项目盘） |
+| 素材盘未挂载 / 软链目标不存在 | 拒绝起录/拒绝跑批，提示先 `nas`（R8） |
+| 软链目标落在本地盘 | 拒绝并提示（防 eMMC 被写满 / 读到残留脏数据），`--allow-local` 可显式放行 |
 | ONNX→engine 转换失败（opset 不兼容） | 明确报错；退路：训练机重导 `opset=13`（命令随错误信息提示） |
 | 某视频段损坏 | 跳过该段记日志，不中断整体 |
 | 重复运行 preannotate | 幂等跳过（.done 标记） |
@@ -229,3 +236,22 @@ nms   = 0.45
 | T6 | 幂等 | ✅ 重跑全部跳过，零重复产出；无鸟视频正常产出 0 张且不报错 |
 
 在线验证（T3 实测有鸟画面 / 白天光照）待角度架好后补做。
+
+## R8 · 素材库迁移到 NAS（**已修复**）
+
+eMMC 可用仅 13GB，按实测 1.46Mbps（≈0.66GB/小时）撑不住阶段 0 的采集量 → 原始视频库改存局域网 NAS，抽帧图与标注仍留本地。完整运维说明见 `docs/storage.md`。
+
+接入方式：`dataset/raw/videos → /home/<user>/nas/videos`（rclone SMB → FUSE，可用 660GB）；挂载使用 `~/bin/nas`（个人运维工具，**不在本仓库**，理由见 R8 末段）。
+
+迁移时发现两处缺陷，均会静默把录像写进 28GB 系统盘：
+
+| # | 缺陷 | 修复 |
+|---|---|---|
+| R8.1 | `record.sh` 的 `df` 查 `$BASE_DIR`（项目盘 = eMMC），而实际写入在 NAS，**磁盘水位检查对真实写入盘失效** | 改查 `$OUT_DIR`（mkdir 之后）；顺手给空值加保护 |
+| R8.2 | 素材盘未挂载时软链断链，`mkdir -p "$VIDEO_DIR/$PERIOD"` 会在本机建出 `~/nas/videos/` 并往里录；挂载后该目录又被 NAS 遮挡，**不可见且占满系统盘** | `record.sh` 新增 `check_storage()`：①软链目标不可达即拒绝；②目标必须落在 `fuse*/nfs*/cifs*/smb*/9p*` 挂载上，否则拒绝（fstype 取自 `/proc/mounts` 最长前缀匹配）；`preannotate.py` 新增等价 `check_video_dir()`（读错目录会产出脏标注）；两者均可用 `--allow-local` 显式放行 |
+
+验证（2026-11-13）：`record.sh`、`preannotate.py` 的落盘体检在 5 种场景下均如预期——真实 NAS 软链通过、本地盘软链拒绝、断链拒绝、普通本地目录通过、`--allow-local` 警告后通过；`storage_fstype()` 对 `~/nas/videos` 返回 `fuse.rclone`、对本地路径返回 `ext4`。
+
+rclone `--vfs-cache-mode writes` 的 2GB 写缓存 vs 单段 40~66MB：余量充足，ffmpeg 分段写 mp4 安全；代价是**未关闭的尾段可能只在本地缓存**，录制务必 Ctrl-C 正常收尾（`storage.md §3`）。
+
+**挂载脚本不进仓库**：`~/bin/nas` 是个人运维工具，与 `rclone`/`ffmpeg` 同层级的外部依赖，不是项目交付物。放进仓库会变成两份副本互相漂移（改了一份另一份还是旧行为），而用软链反向安装又使日常命令反向依赖仓库目录。仓库只负责**检查**素材盘是否可用（`check_storage` / `check_video_dir`），**挂载**本身由环境提供；核心命令已写入 `storage.md §3`，脚本丢失可据以重建。

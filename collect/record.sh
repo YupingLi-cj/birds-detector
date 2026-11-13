@@ -9,6 +9,12 @@
 # 可选参数:
 #   --fps N          录制帧率（默认 15，抽帧只需 0.5fps，15fps 省磁盘）
 #   --device PATH    摄像头设备（默认 /dev/video0）
+#   --allow-local    允许素材库落在本地盘（默认拒绝，见下）
+#
+# 存储（2026-11-13 起）: dataset/videos 是指向 NAS ~/nas/videos 的软链。
+#   素材盘未挂载时软链断链，若不管就会在本机 eMMC（28GB 系统盘）上建目录
+#   把录像写进去 —— 因此起录前强制检查素材库落盘位置，未挂载即拒绝。
+#   细节与排障见 docs/storage.md。
 #
 # 设备号注意（2026-11-13 实测）: 插着 USB 摄像头开机时它是 /dev/video0；
 #   /dev/video1 是 TX2 板载 CSI 摄像头（ov5693，不支持 mjpeg，本方案不用）。
@@ -24,15 +30,17 @@ FPS=15
 DEVICE=/dev/video0
 SEGMENT_SEC=600
 MIN_FREE_MB=2048
+ALLOW_LOCAL=0
 BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 VIDEO_DIR="$BASE_DIR/dataset/videos"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --period)  PERIOD="$2";  shift 2 ;;
-        --minutes) MINUTES="$2"; shift 2 ;;
-        --fps)     FPS="$2";     shift 2 ;;
-        --device)  DEVICE="$2";  shift 2 ;;
+        --period)      PERIOD="$2";  shift 2 ;;
+        --minutes)     MINUTES="$2"; shift 2 ;;
+        --fps)         FPS="$2";     shift 2 ;;
+        --device)      DEVICE="$2";  shift 2 ;;
+        --allow-local) ALLOW_LOCAL=1; shift ;;
         *) echo "未知参数: $1（用法: $0 --period day|night [--minutes N]）"; exit 1 ;;
     esac
 done
@@ -44,6 +52,50 @@ if [ "$PERIOD" != "day" ] && [ "$PERIOD" != "night" ]; then
 fi
 
 # --- 前置检查 ----------------------------------------------------------
+
+# 取覆盖路径 p 的挂载点的文件系统类型（/proc/mounts 最长前缀匹配）
+storage_fstype() {
+    awk -v p="$1" '
+        {
+            m = $2
+            if ((m == "/" || p == m || index(p, m "/") == 1) && length(m) > best) {
+                best = length(m); type = $3
+            }
+        }
+        END { print type }' /proc/mounts
+}
+
+# 素材库落盘体检：dataset/videos 指向 NAS 时，未挂载必须拒绝起录，
+# 否则 mkdir 会在本机新建 ~/nas/videos 把录像写进 28GB 系统盘。
+check_storage() {
+    if [ ! -d "$VIDEO_DIR" ]; then
+        echo "错误: 素材库目录不可访问: $VIDEO_DIR"
+        if [ -L "$VIDEO_DIR" ]; then
+            echo "  dataset/videos 是软链 -> $(readlink "$VIDEO_DIR")"
+            echo "  目标不存在 = 素材盘未挂载（或挂载已失效）"
+        fi
+        echo "  处理: 先挂载素材盘（nas   或   nas status 查看状态），再重试"
+        echo "  说明: docs/storage.md"
+        exit 1
+    fi
+    [ -L "$VIDEO_DIR" ] || return 0   # 普通本地目录，不管
+
+    real=$(readlink -f "$VIDEO_DIR")
+    fstype=$(storage_fstype "$real")
+    case "$fstype" in
+        fuse*|nfs*|cifs*|smb*|9p*) return 0 ;;
+    esac
+    if [ "$ALLOW_LOCAL" -ne 1 ]; then
+        echo "错误: 素材库落盘位置不在网络挂载上，拒绝起录"
+        echo "  软链: $VIDEO_DIR -> $(readlink "$VIDEO_DIR")"
+        echo "  实际: $real  (fstype=${fstype:-unknown})"
+        echo "  可能原因: NAS 未挂载，~/nas 只是本地空目录"
+        echo "  处理: 先 nas 挂载并确认 nas status 正常；确实要写本地盘加 --allow-local"
+        exit 1
+    fi
+    echo "警告: --allow-local 已启用，素材将写入本地盘 $real"
+}
+
 if [ ! -e "$DEVICE" ]; then
     echo "错误: 摄像头设备 $DEVICE 不存在"
     echo "提示: 插着 USB 摄像头开机时应为 /dev/video0（/dev/video1 是板载 CSI）"
@@ -58,14 +110,20 @@ case "$DEV_NAME" in
         exit 1 ;;
 esac
 
-FREE_MB=$(df -BM --output=avail "$BASE_DIR" | tail -1 | tr -dc '0-9')
-if [ "$FREE_MB" -le "$MIN_FREE_MB" ]; then
-    echo "错误: 磁盘剩余 ${FREE_MB}MB，低于安全线 ${MIN_FREE_MB}MB，拒绝起录"
+check_storage
+
+OUT_DIR="$VIDEO_DIR/$PERIOD"
+if ! mkdir -p "$OUT_DIR"; then
+    echo "错误: 无法创建输出目录 $OUT_DIR"
     exit 1
 fi
 
-OUT_DIR="$VIDEO_DIR/$PERIOD"
-mkdir -p "$OUT_DIR"
+# 磁盘水位查实际写入盘（不必是项目盘 —— 素材库在 NAS 上）
+FREE_MB=$(df -BM --output=avail "$OUT_DIR" | tail -1 | tr -dc '0-9')
+if [ -z "$FREE_MB" ] || [ "$FREE_MB" -le "$MIN_FREE_MB" ]; then
+    echo "错误: $OUT_DIR 所在磁盘剩余 ${FREE_MB:-未知}MB，低于安全线 ${MIN_FREE_MB}MB，拒绝起录"
+    exit 1
+fi
 
 LIMIT_ARGS=()
 if [ "$MINUTES" -gt 0 ] 2>/dev/null; then

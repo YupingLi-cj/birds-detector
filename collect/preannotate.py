@@ -80,6 +80,56 @@ DEFAULT_ENGINE = os.path.join(BASE_DIR, 'models', 'yolov8n_coco.engine')
 DEFAULT_CLASSES_3 = 'green,blue,mixed'
 
 
+NET_FS = ('fuse', 'nfs', 'cifs', 'smb', '9p')
+
+
+def mount_fstype(path):
+    """返回覆盖 path 的挂载点文件系统类型（/proc/mounts 最长前缀匹配）。"""
+    best_len, fstype = -1, ''
+    try:
+        with open('/proc/mounts') as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace('\\040', ' ')
+                if path == mp or path.startswith(mp.rstrip('/') + '/'):
+                    if len(mp) > best_len:
+                        best_len, fstype = len(mp), parts[2]
+    except IOError:
+        return ''
+    return fstype
+
+
+def check_video_dir(allow_local):
+    """素材库体检：dataset/videos 指向 NAS 时，未挂载必须拒绝跑（见 docs/storage.md）。
+
+    未挂载时软链断链，放任下去会读/写本机 eMMC 上的同名目录，录到错地方。
+    """
+    if not os.path.isdir(VIDEO_DIR):
+        print('错误: 素材库目录不可访问: %s' % VIDEO_DIR)
+        if os.path.islink(VIDEO_DIR):
+            print('  dataset/videos 是软链 -> %s' % os.readlink(VIDEO_DIR))
+            print('  目标不存在 = 素材盘未挂载（或挂载已失效）')
+        print('  处理: 先挂载素材盘（nas / nas status），再重试；说明见 docs/storage.md')
+        sys.exit(1)
+    if not os.path.islink(VIDEO_DIR):
+        return                    # 普通本地目录，不管
+
+    real = os.path.realpath(VIDEO_DIR)
+    fstype = mount_fstype(real)
+    if fstype.startswith(NET_FS):
+        return
+    if not allow_local:
+        print('错误: 素材库落盘位置不在网络挂载上，拒绝运行')
+        print('  软链: %s -> %s' % (VIDEO_DIR, os.readlink(VIDEO_DIR)))
+        print('  实际: %s  (fstype=%s)' % (real, fstype or 'unknown'))
+        print('  可能原因: NAS 未挂载，~/nas 只是本地空目录')
+        print('  处理: 先 nas 挂载并确认 nas status 正常；确实要读本地盘加 --allow-local')
+        sys.exit(1)
+    print('警告: --allow-local 已启用，素材库读自本地盘 %s' % real)
+
+
 def make_clahe():
     """CLAHE 增强器（可选，--clahe 开启）。
 
@@ -221,7 +271,11 @@ def main():
                         help='启用 CLAHE 增强（默认关闭；实测会引入背景误检，见文档 R6）')
     parser.add_argument('--force', action='store_true',
                         help='忽略 .done 标记，强制重处理所有视频段')
+    parser.add_argument('--allow-local', action='store_true',
+                        help='允许素材库落在本地盘（默认拒绝，防止 NAS 未挂载时读错目录）')
     args = parser.parse_args()
+
+    check_video_dir(args.allow_local)
 
     # --- 模式判定 ---
     if args.classes:
