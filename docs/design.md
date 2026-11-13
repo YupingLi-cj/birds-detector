@@ -32,7 +32,7 @@
 - 夜间无照明场景的红外成像（按"晚上开灯"前提设计）
 - 飞行中的连续跟踪（只认"进食位附近"）
 - 快速掠过画面的稳定识别（接受偶尔漏检）
-- 跨摄像头多路扩展（单路 `/dev/video1`）
+- 跨摄像头多路扩展（单路 `/dev/video0`）
 - 喂食器本体控制逻辑（另行讨论）
 
 ## 2. TX2 环境侦察结论（2025-11-12 实测）
@@ -43,8 +43,13 @@
 | TensorRT | 未装；apt 源可用版本 8.2.1.9（cuda10.2） | TRT 8.2 对 YOLOv5/v8 的 ONNX 支持成熟 |
 | Python | 3.6.9 | 装不了新版 ultralytics / onnxruntime；TX2 侧只做薄推理端 |
 | 已有工具 | ffmpeg、GStreamer；OpenCV / PyTorch / TRT Python 绑定均未装 | 需少量 apt 安装 |
-| 资源 | 8GB 内存；eMMC 28GB，可用 18GB | 充足 |
-| 摄像头 | `/dev/video1` 存在；`v4l-utils` 未装，分辨率/FOV 待架好最终角度后确认 | 记入待办 |
+| 资源 | 8GB 内存；eMMC 28GB，**可用 13GB**（2026-11-13 实测） | 内存充足；存储吃紧，原始视频库外置到 NAS（见下行） |
+| 摄像头 | **`/dev/video0`** = USB 摄像头（支持 mjpeg/yuyv，最高 2592×1944）；`/dev/video1` = 板载 CSI ov5693（不支持 mjpeg，勿用）；`v4l-utils` 未装，FOV 待架好最终角度后确认 | 记入待办 |
+| 外部存储 | 局域网 NAS 素材盘（SMB → rclone FUSE，挂载点 `~/nas`，可用 ~660GB），`dataset/raw/videos` 软链入项目 | 原始视频库不落 eMMC（可用仅 13GB）[^storage] |
+
+[^storage]: 挂载脚本、排障、风险与容量口径见 `docs/storage.md`。
+
+> **修订（2026-11-13 实测）**：原写 `/dev/video1` 有误。插着 USB 摄像头开机时它为 `video0`；`video1` 是 TX2 板载 CSI 摄像头。详见 `docs/phase0-implementation.md` R2。
 
 **核心部署路线**：训练机训练 → 导出 ONNX → TX2 上 `trtexec --fp16` 转 TensorRT engine → TRT 8.2 Python API + 自写 numpy 前后处理推理。
 
@@ -92,7 +97,7 @@ TX2 ── C5 推理服务 ◄────────────── trtexec
 
 ### C1 · 采集器（TX2）
 
-- **录制器**：ffmpeg 从 `/dev/video1` 录 H264 分段（每 10 分钟一段，1080p）。作为原始素材库长期保存，用于将来补难例、换检测器重挖
+- **录制器**：ffmpeg 从 `/dev/video0` 录 H264 分段（每 10 分钟一段，1080p）。作为原始素材库长期保存（存放于 NAS，见 `docs/storage.md`），用于将来补难例、换检测器重挖
 - **预标注器**：读视频段 → C2 推理器（COCO engine）→ 命中 bird 的帧抽帧去重 → 存"原图 jpg + YOLO txt（框已画好）"，按当前时间归入 `day/` 或 `night/` 子目录
 - **抽帧去重口径**：固定间隔为主，≥2 秒/张；感知哈希可选优化，非必需
 
@@ -218,7 +223,7 @@ Gate0 框合格率口径：50 张人工看，框与鸟体基本贴合（IoU≥0.
 | # | 事项 | 触发时机 |
 |---|---|---|
 | 1 | 训练机显卡型号 / 驱动 / CUDA 环境确认（`nvidia-smi`） | 开始训练前 |
-| 2 | 摄像头最终角度架设 + `v4l-utils` 安装 + 分辨率/FOV/格式确认（`v4l2-ctl --all`） | 开始采集前 |
+| 2 | 摄像头最终角度架设 + 分辨率/FOV 确认（`v4l2-ctl --all`） | 开始采集前 |
 | 3 | 白天/夜间两套曝光/白平衡参数值实测 | 摄像头定角度后 |
 | 4 | 参数切换时机（定时 cron vs 人工 vs 光照自适应） | 同上 |
 | 5 | NTP（TX2 无 RTC，重启时钟归零） | B 模式上线前 |

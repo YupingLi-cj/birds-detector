@@ -1,0 +1,257 @@
+# 阶段 0 · 数据采集 —— 实现方案
+
+- 版本：v1.0（已确认）
+- 日期：2026-11-12
+- 上游文档：`docs/design.md`（设计方案 v1.0）
+- 状态：用户已逐节确认，开始实现
+
+## 0. 前置对齐结论（实现前与用户确认的 5 项）
+
+| # | 事项 | 结论 |
+|---|---|---|
+| 1 | 摄像头角度 | 未架好最终角度；本次只交付**代码就绪 + 当前角度试跑验证**，正式批量采集等架好角度后再启动 |
+| 2 | 采集节奏 | 有人值守、手动起停；**不做自动轮转**（eMMC 18GB 不足以支撑连续录制长期保存，见上游 §5.2 修正） |
+| 3 | COCO ONNX | 用户手动下载放入 `models/yolov8n.onnx`（已验证：12.8MB，ONNX 头正常，pytorch 2.1.0 导出） |
+| 4 | day/night 归档 | 起录时人工指定 `--period day|night`；文件名保留真实时间戳，事后可审计 |
+| 5 | 环境安装 | sudo 由助手执行；顺带配置 NTP 时钟同步 |
+
+## 1. 交付物与目录结构
+
+```
+birds_detector/
+├── collect/
+│   ├── record.sh            # C1a 录制器（bash + ffmpeg）
+│   └── preannotate.py       # C1b 预标注器（读视频段→COCO推理→抽帧归档）
+├── detector/
+│   └── core.py              # C2 推理器核心：Detector 类（阶段2复用）
+├── scripts/
+│   └── setup_env.sh         # 环境安装 + ONNX→engine 转换
+├── models/
+│   └── yolov8n.onnx         # COCO 预训练模型（用户提供）
+├── dataset/
+│   ├── videos/{day,night}/  # **软链** → ~/nas/videos（NAS，见 docs/storage.md）
+│   │                        # 段命名 {period}_%Y%m%d_%H%M%S.mp4（段起录时刻）
+│   └── raw/{day,night}/
+│       ├── images/          # 抽出的 jpg，命名 {视频段stem}_{帧毫秒}.jpg
+│       └── labels/          # 同名 txt（YOLO 格式，class 全部写 0=bird）
+└── .gitignore               # dataset/、*.engine 不入库；models/*.onnx 入库作资产备份
+```
+
+`dataset/videos` 是**指向 NAS 的软链**（`~/nas/videos`），2026-11-13 引入（eMMC 可用仅 13GB 撑不住阶段 0 采集量）。抽帧图仍留本地 eMMC。挂载、排障、风险见 `docs/storage.md`。
+
+与上游文档的差异说明：上游写"原图+txt 按 day/night 归档"，实现细分为 `images/` + `labels/` 平行子目录——makesense.ai 导入时正好分别拖两个文件夹。
+
+## 2. 组件设计
+
+### C2 · `detector/core.py`（核心资产，写一次三处用）
+
+- 接口：`Detector(engine_path, class_names, conf_th, nms_th).infer(frame_bgr) → [{cls, name, conf, box}]`
+- 流程：letterbox（灰边填充保比例，640×640）→ TRT `execute_v2` → numpy 解码 `[1,84,8400]` 输出 + 自写逐类 NMS
+- 依赖：`tensorrt`(8.2) / `cv2` / `numpy`（apt）+ **`detector/cuda_mem.py`**（ctypes 直调 libcuda 做显存分配，替代 pycuda——实测 bionic arm64 无 python3-pycuda 包、无 pip3，见 cuda_mem.py 头注）
+- 兼容 Python 3.6 / numpy 1.13 / cv2 3.2（apt 提供的版本）
+- COCO 预标注时传 COCO 80 类名；阶段 2 上线时传 3 类名——同一份代码
+
+### C1a · `collect/record.sh`
+
+- 用法：`./collect/record.sh --period day [--minutes N]`，Ctrl-C 随时停
+- ffmpeg：mjpeg 输入 1080p → x264 软编；**10 分钟自动分段**（`-f segment -segment_time 600`），`-strftime` 按段起录时刻命名
+- 起录前检查：摄像头设备存在、**素材库落盘位置可用**（软链目标可达且落在网络挂载上，见 R8）、**实际输出目录**剩余 > 2GB；不满足即拒绝并明确报错
+- 素材库落盘检查是硬门禁：未挂载时 `mkdir` 会在本机 eMMC 建出 `~/nas/videos` 并把录像写进去（挂载后还被遮挡看不见）。确实要写本地盘加 `--allow-local`
+
+### C1b · `collect/preannotate.py`
+
+- 用法：`python3 collect/preannotate.py`（自动扫 `dataset/videos/` 未处理段，period 从目录名继承）
+- 每 ≥2.0s 抽一帧 → COCO 推理 → 命中 bird（COCO class 14）→ 存 jpg（quality 90）+ 同名 txt
+- **幂等**：`dataset/videos/.done/{stem}` 标记文件，段处理完整结束才写；中断的段重跑从头覆盖，安全
+- 启动前同样的素材库落盘检查（`check_video_dir`，见 R8）：读错目录会产出脏标注，同样硬退出；`--allow-local` 可放行
+- 结束打印统计：各段抽帧数、bird 命中数
+
+## 3. 关键参数（默认值可配）
+
+| 参数 | 默认 | 理由 |
+|---|---|---|
+| 录制分辨率/帧率 | 1080p / 15fps | mjpeg 输入 USB 带宽无压力；抽帧只需 0.5fps，15fps 省一半磁盘且保素材流畅度 |
+| 编码 | x264 ultrafast / crf 23 | TX2 CPU 实时性优先；画质对训练抽帧足够 |
+| 分段时长 | 10 分钟 | 上游定稿 |
+| COCO engine 输入尺寸 | 640 | 官方模型原生尺寸，预标注精度优先 |
+| 预标注 conf | **0.10**（≠上线的 0.5） | 宁多勿漏：实测 COCO 对低头吃食姿态只有 0.10~0.23（见 R4），原定 0.30 会漏掉多数帧 |
+| 预标注 NMS | 0.45 | YOLO 默认值 |
+| 抽帧间隔 | 2.0s | 上游定稿口径 |
+
+## 4. 数据流（一次完整使用）
+
+```
+用户: ./collect/record.sh --period day        # 鸟在时录，Ctrl-C 停
+ →  dataset/videos/day/day_20261112_1700.mp4 ...
+用户: python3 collect/preannotate.py          # 离线跑
+ →  dataset/raw/day/images/*.jpg + labels/*.txt
+用户: 拖 makesense.ai → bird 改 green/blue/mixed → 导出（C3，不在本次范围）
+```
+
+## 5. 错误处理
+
+| 异常 | 行为 |
+|---|---|
+| 摄像头不存在/被占用 | 起录即失败退出，明确报错 |
+| 磁盘 < 2GB | 拒绝起录并提示（查的是**实际输出目录**所在盘，不是项目盘） |
+| 素材盘未挂载 / 软链目标不存在 | 拒绝起录/拒绝跑批，提示先 `nas`（R8） |
+| 软链目标落在本地盘 | 拒绝并提示（防 eMMC 被写满 / 读到残留脏数据），`--allow-local` 可显式放行 |
+| ONNX→engine 转换失败（opset 不兼容） | 明确报错；退路：训练机重导 `opset=13`（命令随错误信息提示） |
+| 某视频段损坏 | 跳过该段记日志，不中断整体 |
+| 重复运行 preannotate | 幂等跳过（.done 标记） |
+| 全程无 bird 命中 | 不是错误（鸟不在画面），正常产出 0 张 |
+
+## 6. 试跑验收标准（本次"跑通"的定义）
+
+| # | 项 | 门线 |
+|---|---|---|
+| T1 | 环境安装 | trtexec 可执行；`import tensorrt/cv2` 全通 |
+| T2 | engine 转换 | 转换成功；trtexec benchmark 时延 < 50ms（fp16 预期 ~20ms） |
+| T3 | 推理正确性 | 现场抓一帧（有鸟）→ 检出 bird、框贴合肉眼判断 |
+| T4 | 录制 | 录 1 分钟 → ffprobe 校验时长/分辨率/帧率 |
+| T5 | 端到端 | 录 1 分钟（鸟在画面）→ 预标注产出 jpg+txt → 抽查 5 张框贴合 |
+| T6 | 幂等 | 重跑 preannotate 零重复产出 |
+
+## 7. 环境安装清单
+
+```
+apt: nvidia-tensorrt（含 trtexec + python3-libnvinfer 8.2.1）
+     python3-opencv  v4l-utils
+     （注：python3-pycuda 在 bionic arm64 无包 → 自写 ctypes 版 detector/cuda_mem.py；
+      systemd-timesyncd 内嵌于 systemd 237 主包，实测已 active，NTP 已同步）
+转换: trtexec --onnx=models/yolov8n.onnx --saveEngine=models/yolov8n_coco.engine --fp16
+```
+
+风险点：`nvidia-tensorrt` 走 NVIDIA Jetson 源（repo.download.nvidia.com），连通性安装时即知；若不通有 JetPack 本地 repo 备选方案，到时再议。
+
+---
+
+# 实测修订与发现（2026-11-13 首轮试跑）
+
+## R1 · 环境类（已修复）
+
+| # | 实测发现 | 处置 |
+|---|---|---|
+| R1.1 | bionic arm64 源**无 `python3-pycuda`**（amd64 才有），本机也无 pip3 | 自写 `detector/cuda_mem.py`（ctypes 直调 libcuda，~80 行）替代 |
+| R1.2 | Tegra 驱动符号差异：**ctx 用无后缀**（`cuDevicePrimaryCtxRetain`/`cuCtxSetCurrent`），**内存用 `_v2`**（无后缀版返回 201 invalid context 空壳） | 已在 `cuda_mem.py` 头注记录，勿改 |
+| R1.3 | `systemd-timesyncd` 在 arm64 内嵌于 systemd 237 主包，无独立包 | 实测已 active、时钟已同步，无需安装 |
+| R1.4 | TX2 未配 locale，Python 3.6 stdout 编码为 ASCII，中文 print 报错 | preannotate.py 内加 UTF-8 wrapper 防御 + `~/.bashrc` 配 `LANG=C.UTF-8` |
+
+## R2 · 摄像头设备号（**设计文档错误，已修正**）
+
+| 项 | 实测 |
+|---|---|
+| `/dev/video0` | **USB HD Camera**（本方案要用的） |
+| `/dev/video1` | TX2 板载 CSI `vi-output, ov5693`，**不支持 mjpeg，ffmpeg 会段错误** |
+
+设计文档 §1.3/§2 原写 `/dev/video1`，实为按设备枚举顺序的误解。`record.sh` 默认值已改 `/dev/video0`，并加了板载 CSI 拒绝逻辑（防止误用段错误）。
+
+## R3 · 帧率时间轴坑（**已修复，影响所有下游**）
+
+实测现象：
+
+1. 输入侧 `-framerate 15` 被驱动强行改成 30：`The driver changed the time per frame from 1/15 to 1/30`
+2. 但实际只产出 **~15.8 fps** 内容 → 容器时间戳与实际内容**错位 2 倍**
+3. 后果：cv2 的 `CAP_PROP_FPS`/`FRAME_COUNT` 全不可信，按它算抽帧间隔会从 2s 变成 4s
+4. 且 OpenCV 只能解出约一半帧数（113 → 59），`ffprobe -count_frames` 同样只有 59
+
+修复（两处）：
+
+- **录制端**：输出侧强制 CFR —— `-r 15`（移除了输入侧 `-framerate`）。实测 23.5s → 353 帧 = 15.00 fps，时间轴准确
+- **预标注端**：`probe_real_fps()` 用 `ffprobe format=duration` + `-count_packets` 算真实帧率（不解码，快），失败才回退 cv2
+
+附带收益：x264 crf23 压制后码率 **1.46 Mbps**，而 mjpeg 直存是 ~22 Mbps（小 15 倍）。
+
+## R4 · COCO 预标注能力实测（**影响阶段 1 数据质量，需决策**）
+
+在真实素材（4 段 / 69 秒 / night）上的实测结果：
+
+| 阈值 | 命中帧比例 | 说明 |
+|---|---|---|
+| conf > 0.30 | ~25% | 原方案阈值 |
+| conf > 0.10 | ~36% | |
+| conf > 0.05 | ~50% | 误检增多（人工删） |
+
+**关键规律：检出能力高度依赖姿态**
+
+- 侧面站立姿态 → 0.75~0.89 高置信度，框贴合良好
+- **低头趴着吃食姿态 → 0.10~0.23，多数低于 0.30** ← 而这是部署场景的核心姿态
+- 裁剪放大后置信度反而下降（0.117→0.095→0.002），证明**不是分辨率瓶颈**，是 COCO 的 bird 分布不含"笼养鹦鹉趴食"这类样本
+
+**两个必须正视的后果：**
+
+1. **漏检 = 负样本污染**：实测一帧画面有 3 只鸟，只检出 1 只。漏掉的鸟在 txt 里无标注 → 训练时被当作背景 → 模型学会"忽略吃食中的鸟"。这比误检严重得多。
+2. **姿态分布偏差**：若只保留命中帧，训练集会系统性偏向站立姿态，与部署场景（吃食）不匹配。
+
+可选对策（待用户决策）：
+
+- **A. 降阈值到 0.10（不加 CLAHE）**：实测 10 张 → **16 张产出**，且零系统性误检
+- **A′. CLAHE 预处理**：小样本上看着提升，**已被大样本证伪**，详见 R6
+- **B. 双轨抽帧**：命中帧带框；长时间无命中的时段补无框图（空 txt），保证吃食姿态覆盖
+- **C. 渐进式 bootstrap**：先人工标 200~300 张 → 训练机训初版专用模型 → 用它预标注剩余数据（准确率远高于 COCO）→ 迭代。改变"先收完再训"的线性流程，但数据质量最高
+
+**已采用：A + C**（用户确认）。`--conf` 默认已改 0.10；`--classes` + `--engine` 已支持切到自家模型。
+
+## R6 · CLAHE 方案被证伪（重要教训）
+
+初版试验（47 帧抽样，只看"每帧最高分"）得出"CLAHE 使命中率 28%→45%"的结论，**这个结论是错的**。
+
+在 14 张实际产出图上做 CLAHE vs 原图逐张对比后：
+
+| 指标 | CLAHE | 原图（raw） |
+|---|---|---|
+| 背景蓝盆被误检为 bird | **9/14 张**（0.06~0.18） | **0/14 张** |
+| 部分帧检出倒退 | 2036.jpg：0.409 → **0.098**<br>2026.jpg：0.376 → **0.111**<br>6077.jpg：0.244 → **0.110** | 稳定 |
+| 高置信检出数（>0.39） | 4 张 | **5 张** |
+
+**结论**：CLAHE 提升的是对比度，也同时把背景蓝盆提升到了“像鸟”的程度；而且会破坏某些帧。已改为**默认关闭**（保留 `--clahe` 作实验开关）。
+
+**方法论教训**：评估预标注质量不能只看“最高分”，必须同时统计误检；且样本量要足够大（看逐张图，而不是只看聚合数字）。
+
+## R7 · 预标注策略最终配置
+
+```
+conf  = 0.10   （宁多勿漏；COCO 对吃食姿态只有 0.10~0.23）
+clahe = off    （默认关闭，R6）
+nms   = 0.45
+```
+
+实测产出对比（同一批 4 段 69 秒素材）：
+
+| 配置 | 产出图 | 框数 | 系统性误检 |
+|---|---|---|---|
+| conf=0.30（原方案） | 10 | 11 | 无 |
+| conf=0.10 + CLAHE | 14 | 20 | **蓝盆 9 张** |
+| **conf=0.10（最终）** | **16** | **19** | **无** |
+
+## R5 · 验收结果（本次离线可验证部分）
+
+| # | 项 | 结果 |
+|---|---|---|
+| T1 | 环境安装 | ✅ trtexec 可用；tensorrt 8.2.1.9 / cv2 3.2.0 / numpy 1.13.3；cuda_mem roundtrip 测试通过 |
+| T2 | engine 转换 | ✅ 515s 转出 13MB engine；**GPU 时延 23.1ms**、42 qps（门线 50ms） |
+| T3 | 推理正确性 | ✅ 代码正确（person/bird 框坐标精准）；⚠️ COCO 对吃食姿态检出能力有限（见 R4） |
+| T4 | 录制 | ✅ 1080p / 15.00 fps / H264 / 1.46 Mbps / duration 准确 |
+| T5 | 端到端 | ✅ 4 段素材 → 36 帧抽帧 → **16 张带框产出**（conf=0.10）/ 19 个框，零系统性误检；框贴合良好 |
+| T6 | 幂等 | ✅ 重跑全部跳过，零重复产出；无鸟视频正常产出 0 张且不报错 |
+
+在线验证（T3 实测有鸟画面 / 白天光照）待角度架好后补做。
+
+## R8 · 素材库迁移到 NAS（**已修复**）
+
+eMMC 可用仅 13GB，按实测 1.46Mbps（≈0.66GB/小时）撑不住阶段 0 的采集量 → 原始视频库改存局域网 NAS，抽帧图与标注仍留本地。完整运维说明见 `docs/storage.md`。
+
+接入方式：`dataset/raw/videos → /home/<user>/nas/videos`（rclone SMB → FUSE，可用 660GB）；挂载使用 `~/bin/nas`（个人运维工具，**不在本仓库**，理由见 R8 末段）。
+
+迁移时发现两处缺陷，均会静默把录像写进 28GB 系统盘：
+
+| # | 缺陷 | 修复 |
+|---|---|---|
+| R8.1 | `record.sh` 的 `df` 查 `$BASE_DIR`（项目盘 = eMMC），而实际写入在 NAS，**磁盘水位检查对真实写入盘失效** | 改查 `$OUT_DIR`（mkdir 之后）；顺手给空值加保护 |
+| R8.2 | 素材盘未挂载时软链断链，`mkdir -p "$VIDEO_DIR/$PERIOD"` 会在本机建出 `~/nas/videos/` 并往里录；挂载后该目录又被 NAS 遮挡，**不可见且占满系统盘** | `record.sh` 新增 `check_storage()`：①软链目标不可达即拒绝；②目标必须落在 `fuse*/nfs*/cifs*/smb*/9p*` 挂载上，否则拒绝（fstype 取自 `/proc/mounts` 最长前缀匹配）；`preannotate.py` 新增等价 `check_video_dir()`（读错目录会产出脏标注）；两者均可用 `--allow-local` 显式放行 |
+
+验证（2026-11-13）：`record.sh`、`preannotate.py` 的落盘体检在 5 种场景下均如预期——真实 NAS 软链通过、本地盘软链拒绝、断链拒绝、普通本地目录通过、`--allow-local` 警告后通过；`storage_fstype()` 对 `~/nas/videos` 返回 `fuse.rclone`、对本地路径返回 `ext4`。
+
+rclone `--vfs-cache-mode writes` 的 2GB 写缓存 vs 单段 40~66MB：余量充足，ffmpeg 分段写 mp4 安全；代价是**未关闭的尾段可能只在本地缓存**，录制务必 Ctrl-C 正常收尾（`storage.md §3`）。
+
+**挂载脚本不进仓库**：`~/bin/nas` 是个人运维工具，与 `rclone`/`ffmpeg` 同层级的外部依赖，不是项目交付物。放进仓库会变成两份副本互相漂移（改了一份另一份还是旧行为），而用软链反向安装又使日常命令反向依赖仓库目录。仓库只负责**检查**素材盘是否可用（`check_storage` / `check_video_dir`），**挂载**本身由环境提供；核心命令已写入 `storage.md §3`，脚本丢失可据以重建。
