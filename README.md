@@ -9,6 +9,7 @@ Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计�
 |---|---|
 | [`docs/design.md`](docs/design.md) | 设计方案 v1.0（定稿）：需求、架构、验收门线 |
 | [`docs/phase0-implementation.md`](docs/phase0-implementation.md) | 阶段 0 采集实现方案 + 实测修订记录 |
+| [`docs/phase1-training.md`](docs/phase1-training.md) | 阶段 1 训练方案：数据现状、按段划分、超参选型、门线可执行性 |
 | [`docs/storage.md`](docs/storage.md) | NAS 素材库：挂载、排障、风险 |
 | [`docs/autorecord.md`](docs/autorecord.md) | 自动事件录制（C1c）：检测到鸟才写盘、参数、存储约束、实测 |
 
