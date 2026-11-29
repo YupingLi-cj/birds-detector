@@ -28,6 +28,7 @@ python3 collect/autorecord.py --period day --hours 4   # 无人值守事件录�
 python3 collect/preannotate.py             # ROI 裁图预标注 → dataset/raw_roi/
 python3 collect/preannotate.py --out-dir ~/nas/dataset/raw_roi   # 产物写 NAS（Mac 直接标注）
 ./scripts/setup_env.sh                     # 环境安装 + ONNX→engine（首次）
+python3 tools/live_preview.py              # 实时预览：摄像头→TRT→浏览器 MJPEG（需先转 birds engine）
 ```
 
 ## 数据
