@@ -409,7 +409,7 @@ def parse_args(argv=None):
         description='临时实时预览：摄像头 -> YOLOv8n TRT -> 浏览器 MJPEG')
     p.add_argument('--engine',
                    default=os.path.join(BASE_DIR, 'models',
-                                        'birds_yolov8n_640.engine'),
+                                        'birds_yolov8n_640_v2.engine'),
                    help='TensorRT engine 路径')
     p.add_argument('--cols', default='green,blue,mixed',
                    help='类别名，顺序必须与训练一致')
