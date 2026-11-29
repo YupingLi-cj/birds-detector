@@ -17,8 +17,8 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-# 段解析：时段/日期/时刻/事件标记
-SEGMENT_PATTERN = re.compile(r"^(day|night)_(\d{8})_(\d{6})_ev")
+# 段解析：时段/日期/时刻。旧素材带 _ev_ 事件标记，实测截图不带，两者都要兼容
+SEGMENT_PATTERN = re.compile(r"^(day|night)_(\d{8})_(\d{6})")
 
 # 类别顺序与标注工程 project.json 一致
 CLASS_NAMES = ["green", "blue", "mixed"]
