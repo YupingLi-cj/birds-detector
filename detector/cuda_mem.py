@@ -38,10 +38,25 @@ def _err_str(rc):
     return 'CUresult=%d' % rc
 
 
+def _rebind():
+    """把已 retain 的 primary context 绑到当前线程。
+
+    CUDA context 是线程局部的：主线程创建 Detector 后，推理线程直接调
+    cuMemcpyHtoD 会报 invalid device context（2026-11-29 TX2 实测）。
+    """
+    rc = _lib.cuCtxSetCurrent(_ctx)
+    if rc != _CUDA_SUCCESS:
+        raise RuntimeError('ctx setCurrent 失败: %s' % _err_str(rc))
+
+
 def _load():
-    """惰性加载 libcuda 并初始化 primary context（进程内只做一次）。"""
+    """惰性加载 libcuda 并初始化 primary context（进程内只做一次）。
+
+    已初始化时只做一次 cuCtxSetCurrent，确保调用线程绑定同一 context。
+    """
     global _lib, _ctx
     if _lib is not None:
+        _rebind()
         return
 
     try:
@@ -124,6 +139,7 @@ class DeviceMemory(object):
 
     def copy_from_host(self, host_array):
         """host_array: 连续内存的 numpy 数组（调用方保证连续性）。"""
+        _load()
         rc = _lib.cuMemcpyHtoD_v2(
             ctypes.c_uint64(self.ptr),
             ctypes.c_void_p(host_array.ctypes.data),
@@ -133,6 +149,7 @@ class DeviceMemory(object):
 
     def copy_to_host(self, host_array):
         """host_array: 连续内存的 numpy 数组，大小须 ≥ 分配字节数。"""
+        _load()
         rc = _lib.cuMemcpyDtoH_v2(
             ctypes.c_void_p(host_array.ctypes.data),
             ctypes.c_uint64(self.ptr),
@@ -142,6 +159,9 @@ class DeviceMemory(object):
 
     def free(self):
         if getattr(self, 'ptr', 0):
+            if _lib is None:
+                return
+            _load()
             rc = _lib.cuMemFree_v2(ctypes.c_uint64(self.ptr))
             self.ptr = 0
             if rc != _CUDA_SUCCESS:
