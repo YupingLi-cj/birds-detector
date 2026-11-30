@@ -12,6 +12,7 @@ Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计�
 | [`docs/phase1-training.md`](docs/phase1-training.md) | 阶段 1 训练方案：数据现状、按段划分、超参选型、门线可执行性 |
 | [`docs/storage.md`](docs/storage.md) | NAS 素材库：挂载、排障、风险 |
 | [`docs/autorecord.md`](docs/autorecord.md) | 自动事件录制（C1c）：检测到鸟才写盘、参数、存储约束、实测 |
+| [`docs/live-preview-capture.md`](docs/live-preview-capture.md) | 实时预览单帧存图：目录约定、`POST /capture` 接口、移动端 UI |
 
 ## 环境
 
@@ -28,7 +29,8 @@ python3 collect/autorecord.py --period day --hours 4   # 无人值守事件录�
 python3 collect/preannotate.py             # ROI 裁图预标注 → dataset/raw_roi/
 python3 collect/preannotate.py --out-dir ~/nas/dataset/raw_roi   # 产物写 NAS（Mac 直接标注）
 ./scripts/setup_env.sh                     # 环境安装 + ONNX→engine（首次）
-python3 tools/live_preview.py              # 实时预览：摄像头→TRT→浏览器 MJPEG（需先转 birds engine）
+python3 tools/live_preview.py              # 实时预览：摄像头→TRT→浏览器 MJPEG；手机点「保存原图」存当前帧
+python3 tools/live_preview.py --out-dir ~/captures --period night   # 指定存图目录与段前缀
 ```
 
 ## 数据
@@ -36,4 +38,5 @@ python3 tools/live_preview.py              # 实时预览：摄像头→TRT→�
 - `dataset/` 与 `*.engine` 不入库（见 `.gitignore`），`models/*.onnx` 作为资产入库备份
 - 原始视频在 NAS（`~/nas/videos`），经 `dataset/raw/videos` 软链入项目
 - 预标注产物：`dataset/raw_roi/{day,night}/{images,labels}/`（ROI 裁剪图 962×701，可直接拖 makesense.ai）
+- 存图（`live_preview.py` 按钮）：`dataset/captures/<day|night>_<YYYYMMDD>_<HHMMSS>/`，1920×1080 未画框原图；一次启动一个会话目录（= 一个视频段），换场景请重启服务。采集端不写 txt，进训练集前需补空 txt（否则 `train/split_dataset.py` 整批退出）
 - 旧全图模式产物在 `dataset/raw/`（坐标体系不同，勿与新产物混用）

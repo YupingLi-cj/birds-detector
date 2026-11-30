@@ -15,6 +15,11 @@
     /snapshot  当前画框图（单张 JPEG，方便截图存档）
     /raw       当前原始帧（不带框，按需编码，用于对照）
     /stats     当前统计与检测结果 JSON
+    POST /capture  保存当前帧的 1920x1080 原图（未画框）到会话目录
+
+存图目录: {--out-dir}/{day|night}_{YYYYMMDD}_{HHMMSS}/{同名}_{序号}.jpg
+一次服务启动对应一个会话目录（= 一个视频段），换场景请重启服务。
+采集端不写 txt；进训练集前需补空 txt，否则 train/split_dataset.py 会整批退出。
 
 依赖: python3-opencv 3.2 / tensorrt 8.2（TX2 apt 已装），本文件不用新库。
 """
@@ -24,6 +29,7 @@ import io
 import json
 import logging
 import os
+import queue
 import socketserver
 import sys
 import threading
@@ -48,27 +54,102 @@ CLASS_COLORS = [
     (0, 165, 255),    # mixed（橙）
 ]
 
+MIN_FREE_GB = 1.0            # 存图前要求的最小剩余空间
+SAVE_QUEUE_SIZE = 8          # 待写队列上限，连点超过即 429
+
 INDEX_HTML = """<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111111">
 <title>bird live preview</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #111; overflow: hidden; }
-  #wrap { display: flex; align-items: center; justify-content: center; height: 100%; }
-  img { max-width: 100%; max-height: 100%; }
-  #links { position: fixed; right: 8px; bottom: 6px; font: 12px monospace; }
-  #links a { color: #ddd; background: rgba(0,0,0,.65); padding: 2px 8px;
-             margin-left: 4px; text-decoration: none; }
+  html, body { margin: 0; height: 100%; background: #111; overflow: hidden;
+               -webkit-user-select: none; user-select: none; }
+  body { display: flex; flex-direction: column; }
+  #wrap { flex: 1 1 auto; min-height: 0; display: flex;
+          align-items: center; justify-content: center; }
+  #wrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  footer { flex: 0 0 auto;
+           padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); }
+  #cap { display: block; width: 100%; min-height: 64px; border: 0;
+         border-radius: 12px; background: #2ecc71; color: #06381a;
+         font-size: 20px; font-weight: 600;
+         touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  #cap:disabled { background: #555; color: #aaa; }
+  #toast { position: fixed; left: 50%;
+           bottom: calc(96px + env(safe-area-inset-bottom));
+           transform: translateX(-50%); max-width: 88vw; padding: 10px 16px;
+           border-radius: 8px; background: rgba(0,0,0,.88); color: #eee;
+           font: 14px monospace; opacity: 0; transition: opacity .2s;
+           pointer-events: none; word-break: break-all; }
+  #toast.show { opacity: 1; }
+  #stats { position: fixed; right: 10px; top: 6px; font: 12px monospace;
+           color: #888; padding: 4px 8px; text-decoration: none; }
 </style>
 </head>
 <body>
 <div id="wrap"><img src="/stream" alt="stream"></div>
-<div id="links">
-  <a href="/snapshot" target="_blank">snapshot</a>
-  <a href="/raw" target="_blank">raw</a>
-  <a href="/stats" target="_blank">stats</a>
-</div>
+<footer><button id="cap">📷 保存原图</button></footer>
+<div id="toast"></div>
+<a id="stats" href="/stats" target="_blank">stats</a>
+<script>
+(function () {
+  var btn = document.getElementById('cap');
+  var toast = document.getElementById('toast');
+  var label = btn.textContent;
+  var timer = null;
+
+  function show(text, ok) {
+    toast.textContent = text;
+    toast.style.color = ok ? '#7ef29b' : '#ff9b9b';
+    toast.classList.add('show');
+    clearTimeout(timer);
+    timer = setTimeout(function () { toast.classList.remove('show'); }, 2200);
+  }
+
+  function finish() {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+
+  function save() {
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    var ctl = null;
+    try { ctl = new AbortController(); } catch (e) {}
+    var tid = setTimeout(function () { if (ctl) { ctl.abort(); } }, 4000);
+    fetch('/capture', { method: 'POST', cache: 'no-store',
+                        signal: ctl ? ctl.signal : undefined })
+      .then(function (r) {
+        return r.json().then(function (j) { return [r.status, j]; });
+      })
+      .then(function (res) {
+        var code = res[0], j = res[1];
+        if (!j || j.ok !== true) {
+          show('✗ ' + ((j && j.error) || ('HTTP ' + code)), false);
+        } else if (j.duplicate) {
+          show('＝ 同一帧已存 ' + j.file, true);
+        } else if (j.pending) {
+          show('… 写入中 ' + j.file, true);
+        } else {
+          show('✓ 已存 ' + j.file, true);
+        }
+      })
+      .catch(function (err) {
+        show('✗ ' + (err && err.name === 'AbortError' ? '请求超时' : '网络错误'),
+             false);
+      })
+      .then(function () {
+        clearTimeout(tid);
+        finish();
+      });
+  }
+
+  btn.addEventListener('click', save);
+})();
+</script>
 </body>
 </html>
 """
@@ -92,7 +173,19 @@ class PreviewState(object):
         self.jpeg = None          # 画框后的编码结果（bytes）
         self.jpeg_seq = 0
         self.raw_small = None     # 与 jpeg 同源同时刻、未画框的缩放帧
+        self.raw_full = None      # 与 jpeg 同源同时刻、未画框的原始帧（存图用）
+        self.raw_full_seq = 0
         self.stats = None         # dict，/stats 直接序列化
+
+        # 存图（HTTP 线程与 save 线程之间）
+        self.save_lock = threading.Lock()
+        self.save_q = queue.Queue(maxsize=SAVE_QUEUE_SIZE)
+        self.session = ''         # 会话名，同时是文件名前缀和段 ID
+        self.save_dir = ''        # {out-dir}/{session}
+        self.next_seq = 0         # 最近分配的序号
+        self.saved = 0            # 成功写盘张数
+        self.last_file = ''       # 最近成功写盘的文件名
+        self.last_frame_seq = -1  # 已认领的帧号，用于忽略同帧重复点击
 
 
 def _ensure_utf8_stdio():
@@ -118,6 +211,78 @@ def _fps(recent):
         return 0.0
     span = recent[-1] - recent[0]
     return (len(recent) - 1) / span if span > 1e-6 else 0.0
+
+
+def _auto_period():
+    """按当前时刻决定段前缀：6:00-18:00 为 day，其余 night。"""
+    return 'day' if 6 <= time.localtime().tm_hour < 18 else 'night'
+
+
+def _make_session(period):
+    """会话名 = 段 ID。启动时生成一次，整个进程固定。"""
+    return '%s_%s' % (period, time.strftime('%Y%m%d_%H%M%S'))
+
+
+def _free_gb(path):
+    """path 或其最近存在祖先所在文件系统的可用空间（GB），失败返回 -1。"""
+    probe = path
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return -1.0
+        probe = parent
+    try:
+        st = os.statvfs(probe)
+        return st.f_bavail * st.f_frsize / float(1024 ** 3)
+    except OSError:
+        return -1.0
+
+
+class SaveTask(object):
+    """一次存图请求：HTTP 线程入队，save 线程写完置位 done。"""
+
+    __slots__ = ('frame', 'path', 'filename', 'frame_seq', 'error', 'done')
+
+    def __init__(self, frame, path, filename, frame_seq):
+        self.frame = frame
+        self.path = path
+        self.filename = filename
+        self.frame_seq = frame_seq
+        self.error = None
+        self.done = threading.Event()
+
+
+def save_loop(state, args):
+    """串行写盘。编码与 imwrite 都在此线程，避免连点抢推理 CPU。"""
+    while True:
+        try:
+            task = state.save_q.get(timeout=0.5)
+        except queue.Empty:
+            if state.stop.is_set() and state.save_q.empty():
+                return
+            continue
+        if task is None:                 # 退出哨兵
+            return
+        try:
+            ok = cv2.imwrite(task.path, task.frame, [
+                int(cv2.IMWRITE_JPEG_QUALITY), args.save_jpeg_quality])
+            if not ok:
+                task.error = 'imwrite failed'
+        except Exception as e:
+            task.error = str(e)
+
+        if task.error:
+            LOG.warning('存图失败 %s: %s', task.filename, task.error)
+            with state.save_lock:        # 失败则释放帧号，允许重试
+                if state.last_frame_seq == task.frame_seq:
+                    state.last_frame_seq = -1
+        else:
+            size = os.path.getsize(task.path)
+            with state.save_lock:
+                state.saved += 1
+                state.last_file = task.filename
+            LOG.info('存图 %s (%.0f KB)', task.filename, size / 1024.0)
+        task.done.set()
 
 
 def open_camera(args):
@@ -295,6 +460,8 @@ def infer_loop(state, detector, args):
             state.jpeg = buf.tobytes()
             state.jpeg_seq += 1
             state.raw_small = raw_small
+            state.raw_full = frame       # 与 jpeg 同源，存图即所见
+            state.raw_full_seq = frame_seq
             state.stats = stats
             state.cond.notify_all()
 
@@ -326,13 +493,25 @@ class PreviewHandler(BaseHTTPRequestHandler):
                 self._raw()
             elif path == '/stats':
                 self._stats()
+            elif path == '/capture':
+                self.send_error(405)    # 只接受 POST，防浏览器预取误存
             else:
                 self.send_error(404)
         except (BrokenPipeError, ConnectionResetError):
             pass                 # 浏览器关页面/刷新，正常现象
 
-    def _send_body(self, body, ctype, cache=False):
-        self.send_response(200)
+    def do_POST(self):
+        path = self.path.split('?', 1)[0]
+        try:
+            if path == '/capture':
+                self._capture()
+            else:
+                self.send_error(404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_body(self, body, ctype, cache=False, code=200):
+        self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         if not cache:
@@ -389,13 +568,98 @@ class PreviewHandler(BaseHTTPRequestHandler):
             return
         self._send_body(buf.tobytes(), 'image/jpeg')
 
+    def _send_json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self._send_body(body, 'application/json; charset=utf-8', code=code)
+
+    def _capture(self):
+        """把与当前 JPEG 同源的原始帧写盘，一次点击一张。"""
+        state = self.state
+        if state.stop.is_set():
+            self._send_json(503, {'ok': False, 'error': 'stopping'})
+            return
+
+        with state.cond:
+            frame = state.raw_full
+            frame_seq = state.raw_full_seq
+        if frame is None:
+            self._send_json(503, {'ok': False, 'error': 'no frame'})
+            return
+
+        free = _free_gb(state.save_dir)
+        if 0 <= free < MIN_FREE_GB:
+            self._send_json(507, {'ok': False,
+                                  'error': 'free %.2fGB < %.1fGB'
+                                           % (free, MIN_FREE_GB)})
+            return
+
+        duplicate = False
+        filename = ''
+        err = None
+        with state.save_lock:
+            if frame_seq == state.last_frame_seq:
+                duplicate = True
+                filename = state.last_file
+            else:
+                try:
+                    os.makedirs(state.save_dir, exist_ok=True)
+                except OSError as e:
+                    err = 'mkdir: %s' % e
+                if err is None:
+                    seq = state.next_seq + 1
+                    filename = '%s_%04d.jpg' % (state.session, seq)
+                    while os.path.exists(
+                            os.path.join(state.save_dir, filename)):
+                        seq += 1
+                        filename = '%s_%04d.jpg' % (state.session, seq)
+                    state.next_seq = seq
+                    state.last_frame_seq = frame_seq   # 先认领防并发重复
+
+        if duplicate:
+            self._send_json(200, {'ok': True, 'duplicate': True,
+                                  'file': filename})
+            return
+        if err is not None:
+            self._send_json(500, {'ok': False, 'error': err})
+            return
+
+        task = SaveTask(frame, os.path.join(state.save_dir, filename),
+                        filename, frame_seq)
+        try:
+            state.save_q.put_nowait(task)
+        except queue.Full:
+            with state.save_lock:       # 未入队，释放帧号允许重试
+                if state.last_frame_seq == frame_seq:
+                    state.last_frame_seq = -1
+            self._send_json(429, {'ok': False, 'error': 'busy'})
+            return
+
+        if not task.done.wait(2.0):
+            self._send_json(202, {'ok': True, 'pending': True,
+                                  'file': filename})
+            return
+        if task.error:
+            self._send_json(500, {'ok': False, 'error': task.error,
+                                  'file': filename})
+            return
+
+        self._send_json(200, {'ok': True, 'file': filename,
+                              'bytes': os.path.getsize(task.path)})
+
     def _stats(self):
         with self.state.cond:
             stats = self.state.stats
         if stats is None:
             self.send_error(503, 'no result yet')
             return
-        body = json.dumps(stats, ensure_ascii=False, indent=2).encode('utf-8')
+        with self.state.save_lock:
+            save = {
+                'save_dir': self.state.save_dir,
+                'saved': self.state.saved,
+                'last_file': self.state.last_file,
+            }
+        body = json.dumps(dict(stats, **save), ensure_ascii=False,
+                          indent=2).encode('utf-8')
         self._send_body(body, 'application/json; charset=utf-8')
 
 
@@ -423,6 +687,13 @@ def parse_args(argv=None):
     p.add_argument('--stream-width', type=int, default=960,
                    help='显示宽度，0 表示原始尺寸')
     p.add_argument('--jpeg-quality', type=int, default=80)
+    p.add_argument('--save-jpeg-quality', type=int, default=95,
+                   help='存图 JPEG 质量（默认 95，与流质量 --jpeg-quality 无关）')
+    p.add_argument('--out-dir',
+                   default=os.path.join(BASE_DIR, 'dataset', 'captures'),
+                   help='存图父目录，自动建会话子目录（默认 dataset/captures）')
+    p.add_argument('--period', choices=('day', 'night'), default=None,
+                   help='段前缀，默认按启动时刻判断（6:00-18:00 为 day）')
     p.add_argument('--port', type=int, default=8080)
     p.add_argument('--bind', default='0.0.0.0')
     p.add_argument('--max-read-fails', type=int, default=10)
@@ -436,6 +707,8 @@ def parse_args(argv=None):
         p.error('--stream-width 不能为负')
     if not 0 <= args.jpeg_quality <= 100:
         p.error('--jpeg-quality 必须在 [0,100]')
+    if not 0 <= args.save_jpeg_quality <= 100:
+        p.error('--save-jpeg-quality 必须在 [0,100]')
     return args
 
 
@@ -476,13 +749,21 @@ def main(argv=None):
                   args.device)
         return 2
 
+    period = args.period or _auto_period()
+    session = _make_session(period)
     state = PreviewState()
+    state.session = session
+    state.save_dir = os.path.join(os.path.abspath(
+        os.path.expanduser(args.out_dir)), session)
     capture_t = threading.Thread(target=capture_loop,
                                  args=(state, cap, args), name='capture')
     infer_t = threading.Thread(target=infer_loop,
                                args=(state, detector, args), name='infer')
+    save_t = threading.Thread(target=save_loop,
+                              args=(state, args), name='save')
     capture_t.daemon = True
     infer_t.daemon = True
+    save_t.daemon = True
 
     PreviewHandler.state = state
     try:
@@ -494,8 +775,10 @@ def main(argv=None):
 
     capture_t.start()
     infer_t.start()
+    save_t.start()
     LOG.info('服务已启动，浏览器打开 http://<TX2-IP>:%d/', args.port)
-    LOG.info('  /stream MJPEG   /snapshot 单张   /raw 原图   /stats JSON')
+    LOG.info('存图目录: %s', state.save_dir)
+    LOG.info('  /stream MJPEG   POST /capture 存原图   /stats JSON')
     server.timeout = 0.5        # 让主循环能感知 stop（推理线程 fatal 时会置位）
     try:
         while not state.stop.is_set():
@@ -506,9 +789,14 @@ def main(argv=None):
         state.stop.set()
         with state.cond:
             state.cond.notify_all()
+        try:
+            state.save_q.put_nowait(None)
+        except queue.Full:
+            pass                 # worker 会随队列写完自行退出
         server.server_close()
         capture_t.join(timeout=2.0)
         infer_t.join(timeout=2.0)
+        save_t.join(timeout=2.0)
         LOG.info('已退出')
     return 0
 
