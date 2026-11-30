@@ -392,6 +392,8 @@ tools/
 [Unit]
 Description=Bird Detector Service (YOLOv8n TRT)
 After=network.target
+StartLimitBurst=5
+StartLimitIntervalSec=60
 
 [Service]
 Type=notify
@@ -400,8 +402,6 @@ WorkingDirectory=/home/<user>/birds_detector
 ExecStart=/usr/bin/python3 service/main.py --config service/config.json
 Restart=on-failure
 RestartSec=5
-StartLimitBurst=5
-StartLimitIntervalSec=60
 WatchdogSec=15
 SupplementaryGroups=video
 Environment=PYTHONUNBUFFERED=1
