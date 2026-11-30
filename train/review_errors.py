@@ -38,6 +38,8 @@ def parse_args():
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--conf", type=float, default=0.5)
     parser.add_argument("--match-iou", type=float, default=0.5)
+    parser.add_argument("--batch", type=int, default=8,
+                        help="推理批大小；全量清单必须显式限制，否则 ultralytics 按图数推断会 OOM")
     parser.add_argument("--device", default="0")
     return parser.parse_args()
 
@@ -119,10 +121,13 @@ def main():
     records = []
 
     results = model.predict(
-        source=[str(path) for path in image_paths],
+        # 传清单文件而非路径列表：ultralytics 对 list 输入走 LoadPilAndNumpy，
+        # 会把整个列表当一批（忽略 batch 参数），全量清单时直接 OOM
+        source=str(args.list),
         imgsz=args.imgsz,
         conf=args.conf,
         iou=0.7,
+        batch=args.batch,
         device=args.device,
         verbose=False,
         stream=True,
