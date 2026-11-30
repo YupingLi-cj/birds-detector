@@ -1,7 +1,7 @@
 # 鹦鹉个体识别系统
 
 Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计数量，为喂食器控制提供输入。
-当前进度：**阶段 0 · 数据采集**（连续录制、自动事件录制、COCO 预标注均已跑通，待摄像头定角度后批量采集）。
+当前进度：**阶段 1 · 训练**（v1.0 / v2.0 / v3.0 已完成，L1 门线通过；v3.0 待 TX2 实测，见 `docs/phase1-training.md` §5.3）。
 
 ## 文档
 
@@ -9,6 +9,7 @@ Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计�
 |---|---|
 | [`docs/design.md`](docs/design.md) | 设计方案 v1.0（定稿）：需求、架构、验收门线 |
 | [`docs/phase0-implementation.md`](docs/phase0-implementation.md) | 阶段 0 采集实现方案 + 实测修订记录 |
+| [`docs/phase1-training.md`](docs/phase1-training.md) | 阶段 1 训练方案：数据现状、按段划分、超参选型、门线可执行性 |
 | [`docs/storage.md`](docs/storage.md) | NAS 素材库：挂载、排障、风险 |
 | [`docs/autorecord.md`](docs/autorecord.md) | 自动事件录制（C1c）：检测到鸟才写盘、参数、存储约束、实测 |
 
@@ -27,6 +28,7 @@ python3 collect/autorecord.py --period day --hours 4   # 无人值守事件录�
 python3 collect/preannotate.py             # ROI 裁图预标注 → dataset/raw_roi/
 python3 collect/preannotate.py --out-dir ~/nas/dataset/raw_roi   # 产物写 NAS（Mac 直接标注）
 ./scripts/setup_env.sh                     # 环境安装 + ONNX→engine（首次）
+python3 tools/live_preview.py              # 实时预览：摄像头→TRT→浏览器 MJPEG（需先转 birds engine）
 ```
 
 ## 数据
