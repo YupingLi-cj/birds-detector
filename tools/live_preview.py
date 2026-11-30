@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """临时实时预览服务：USB 摄像头 -> YOLOv8n TensorRT -> 浏览器 MJPEG
 
-定位（见 docs/phase1-training.md 之后的讨论）：A 路线，临时验证用，不进正式结构。
+定位：临时验证/换 engine 快速对比用，不进正式结构。
+正式常驻服务见 service/ 与 docs/service.md（同一摄像头，二者不可同时运行）。
 浏览器端只有一张 <img>，画框与统计条全部在服务端完成，零前端依赖。
 
 用法:
