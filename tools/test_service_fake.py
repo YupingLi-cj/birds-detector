@@ -265,7 +265,8 @@ class TestHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         text = body.decode('utf-8')
         for token in ('viewport', 'id="cap"', 'EventSource',
-                      'X-Requested-With', '保存原图'):
+                      'X-Requested-With', '保存原图', 'id="hud2"',
+                      'setInterval', 'renderList'):
             self.assertIn(token, text)
 
     def test_latest_no_observation(self):
@@ -313,6 +314,9 @@ class TestHttp(unittest.TestCase):
             self.assertIn(key, s)
         self.assertFalse(s['service']['no_stream'])
         self.assertIn('clock_ok', s['service'])
+        self.assertEqual(s['service']['conf'], 0.5)
+        self.assertEqual(s['camera']['width'], 1920)
+        self.assertEqual(s['camera']['height'], 1080)
         self.assertEqual(s['pipeline']['frames_inferred'], 1)
 
     def test_capture_ok(self):
@@ -388,6 +392,51 @@ class TestHttp(unittest.TestCase):
         self.assertIn('event: observation', text)
         self.assertIn('data:', text)
         self.assertIn('"schema":1', text)
+
+
+class TestEncode(unittest.TestCase):
+    """MJPEG 编码：保留检测框，不再叠加 HUD 黑条。"""
+
+    def test_detections_without_hud(self):
+        tmp = tempfile.mkdtemp(prefix='birdtest_')
+        st = state.State('day_20261201_000000',
+                         os.path.join(tmp, 'day_20261201_000000'))
+        cfg = config.default_config()
+        cfg['stream_width'] = 960
+        cfg['jpeg_quality'] = 80
+        frame = np.full((1080, 1920, 3), 128, dtype=np.uint8)
+        st.publish_frame(frame, time.monotonic(), time.time())
+        st.publish_observation(_make_obs(), frame)
+        t = threading.Thread(target=pipeline.encode_loop, args=(st, cfg))
+        t.daemon = True
+        t.start()
+        jpeg = None
+        try:
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                with st.cond:
+                    if st.jpeg_seq > 0:
+                        jpeg = st.jpeg
+                        break
+                    st.cond.wait(timeout=0.1)
+            self.assertIsNotNone(jpeg)
+            img = cv2.imdecode(np.frombuffer(jpeg, np.uint8),
+                               cv2.IMREAD_COLOR)
+            self.assertEqual(img.shape, (540, 960, 3))
+
+            # 顶部 52px 不再被黑条覆盖（灰底编码后仍接近 128）
+            for c in range(3):
+                self.assertLess(abs(int(img[2, 2, c]) - 128), 12)
+
+            # 检测框仍被绘制：原图 (10,20) 缩放到 (5,10)，类色绿色
+            self.assertGreater(int(img[10, 5, 1]), 140)
+            self.assertLess(int(img[10, 5, 0]), 110)
+        finally:
+            st.stop.set()
+            with st.cond:
+                st.cond.notify_all()
+            t.join(timeout=2.0)
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class TestNoStream(unittest.TestCase):

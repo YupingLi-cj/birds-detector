@@ -1,8 +1,8 @@
 # 检测服务（C5）· 设计方案
 
-- 版本：v1.0（定稿）
+- 版本：v1.1
 - 日期：2026-12-01
-- 状态：已逐节确认，待实现
+- 状态：v1.0 已实现；v1.1 可视化修订已实现（HUD 移出画面、列表固定高度）
 - 上游：[`design.md`](design.md) §3.1 / §4 C5、[`phase1-training.md`](phase1-training.md)
 - 下游契约：[`api.md`](api.md)
 - 取代：`tools/live_preview.py` 的正式服务定位（该工具保留为临时调试用）
@@ -53,7 +53,7 @@
         │                             │              ├──► SSE 广播 ─────► GET /observations
         │                             │              └──► state.ring（轻量摘要，10 分钟）
         │                             ▼
-        │                          encode 线程（独立节拍）：画框 + 缩放 + JPEG
+        │                          encode 线程（独立节拍）：缩放 + 画框 + JPEG
         │                             │
         │                             ▼
         │                          state.jpeg + state.raw_full
@@ -69,7 +69,7 @@
 |---|---|---|---|---|
 | capture | 1 | `cap.read()` 持续读帧，覆盖式保留最新 | 跟随摄像头 15fps | 读失败重连，不阻塞其他线程 |
 | infer | 1 | 取最新帧 → TRT → 跟踪 → 发布观测 | 10fps（可配） | 落后重置节拍，绝不追帧 |
-| encode | 1 | 取最新"帧 + 观测"→ 画框 → 缩放 → JPEG | 跟随 infer，可降频 | 与推理解耦，编码慢不拖推理；`--no-stream` 时不启动 |
+| encode | 1 | 取最新"帧 + 观测"→ 缩放 → 画框 → JPEG（不叠加 HUD） | 跟随 infer，可降频 | 与推理解耦，编码慢不拖推理；`--no-stream` 时不启动 |
 | save | 1 | 串行写存图队列 | 事件驱动 | 队列上限 8，磁盘 <1GB 拒绝 |
 | HTTP | 按客户端 | MJPEG / SSE 长连接，普通请求 | — | `ThreadingHTTPServer`，daemon 线程 |
 | main | 1 | accept 循环、信号处理、看门狗通知 | 0.5s | 退出时按序停线程并 join |
@@ -242,7 +242,7 @@ tools/
 | 方法 | 路径 | 返回 | 说明 |
 |---|---|---|---|
 | GET | `/` | HTML | 内嵌页面，无外部资源 |
-| GET | `/stream` | MJPEG | 带框画面；`no_stream` 时 503 |
+| GET | `/stream` | MJPEG | 带检测框画面（无 HUD 叠加）；`no_stream` 时 503 |
 | GET | `/latest` | 观测 JSON | 无观测/过期 → 503（§3.4） |
 | GET | `/observations` | SSE | 每帧一条 `event: observation`，15s 心跳 |
 | GET | `/stats` | 统计 JSON | §4.2 |
@@ -258,9 +258,10 @@ tools/
 ```json
 {
   "service": {
-    "version": "1.0.0", "session": "day_20261201_153000",
+    "version": "1.1.0", "session": "day_20261201_153000",
     "engine": "models/birds_yolov8n_640_v3.engine",
     "input_size": 640, "classes": ["green","blue","mixed"],
+    "conf": 0.5,
     "no_stream": false, "clock_ok": true, "uptime_s": 3600
   },
   "pipeline": {
@@ -270,13 +271,16 @@ tools/
     "frames_in": 54000, "frames_inferred": 36000,
     "detections_total": 1200, "tracks_total": 42, "saves_total": 7
   },
-  "camera": {"connected": true, "last_frame_age_ms": 67},
+  "camera": {"connected": true, "width": 1920, "height": 1080,
+             "last_frame_age_ms": 67},
   "system": {"rss_mb": 180.2, "disk_free_gb": 12.3, "temp_c": 58.0, "load1": 1.8},
   "clients": {"sse": 1, "mjpeg": 1}
 }
 ```
 
 - `infer_ms_p95` 用最近 300 帧计算，验收看尾部而非平均值。
+- `service.conf`：运行时的置信度阈值。
+- `camera.width/height`：最新原帧像素尺寸，无帧时为 `null`。
 - `clock_ok`：系统年份 ≥ 2025。TX2 无 RTC，时钟错误会让 `session` 和存图文件名失去意义。
 - `system` 各项读 `/proc`、`statvfs`、`/sys/class/thermal`；读不到返回 `null`，统计接口本身不失败。
 - `clients` 用于排查"手机多标签页把线程占满"。
@@ -317,27 +321,30 @@ tools/
 ### 5.1 布局（竖屏优先）
 
 ```
-┌──────────────────────────────┐
-│ 9.8fps · 27ms · 2只 · 38ms  ⓘ│  ← HUD：SSE 更新，断线变红
-├──────────────────────────────┤
-│                              │
-│        [MJPEG 画面]          │  ← object-fit: contain
-│         （带框）              │
-│                              │
-├──────────────────────────────┤
-│ #3  green  94%        4.2s   │  ← track 列表：SSE 更新，可滚动
-│ #4  blue   88%        1.1s   │
-│ #2  mixed  76%  -0.5s(灰)    │  ← lost_s>0 置灰
-├──────────────────────────────┤
-│      [ 📷 保存原图 ]          │  ← 固定底部，safe-area-inset
-└──────────────────────────────┘
+┌──────────────────────────────────────┐
+│ 9.8fps · 27ms · 2只 · 38ms          │  ← #hud1：SSE 每帧，断线变红
+│ cam 14.9fps · 1920×1080 · conf 0.50 │  ← #hud2：/stats 每 5s
+├──────────────────────────────────────┤
+│                                      │
+│             [MJPEG 画面]             │  ← 无 HUD 黑条，仅检测框
+│              （带框）                │
+│                                      │
+├──────────────────────────────────────┤
+│ #3  green  94%                4.2s   │  ← 列表固定 3 行高
+│ #4  blue   88%                1.1s   │
+│ #2  mixed  76%  -0.5s(灰)            │  ← lost_s>0 置灰
+├──────────────────────────────────────┤
+│           [ 📷 保存原图 ]            │  ← 固定底部，safe-area-inset
+└──────────────────────────────────────┘
 ```
 
 | 项 | 设计 |
 |---|---|
-| 可视区 | `viewport-fit=cover`；画面 `flex:1`，列表 `flex:0 0 auto` 最大 30vh 可滚动 |
-| HUD | 每帧从 SSE 更新；`onerror` 显示"观测断开"，重连后恢复 |
-| track 列表 | 全部活跃 track（通常 0~3 条）；空状态显示"画面中暂无鸟" |
+| 可视区 | `viewport-fit=cover`；画面 `flex:1`，列表固定 3 行高（87px）可滚动，不随 track 数变化 |
+| HUD #hud1 | 每帧从 SSE 更新；`onerror` 显示"观测断开"，重连后恢复 |
+| HUD #hud2 | 每 5s 从 `/stats` 刷新 `cam fps · 原图尺寸 · conf`；失败保留上次值 |
+| track 列表 | 全部活跃 track（通常 0~3 条）；固定 3 行，第 4 行起内部滚动；空状态显示“画面中暂无鸟”；按 `track_id` 增量更新 DOM，不重置滚动位置 |
+| 画面叠加 | MJPEG 仅烧录检测框和 `cls conf` 标签，不再叠加 HUD 黑条 |
 | 存图按钮 | `min-height:64px`、20px 字、`touch-action:manipulation`，沿用现有 toast 交互 |
 | stats | 右上角小字链接，打开裸 JSON |
 | 点击画面 | 不存图（防误触）；只有按钮触发 |
@@ -347,10 +354,11 @@ tools/
 ### 5.2 前端数据流
 
 ```
-页面加载 → fetch('/stats') 判断 no_stream
+页面加载 → fetch('/stats') 判断 no_stream，同时填充 HUD 第二行
         → fetch('/latest') 初始化 HUD/列表
-        → new EventSource('/observations') 持续更新
-        → <img src="/stream"> 独立 MJPEG
+        → new EventSource('/observations') 每帧更新 HUD 第一行/列表
+        → setInterval(5s) fetch('/stats') 刷新 cam fps/尺寸/conf
+        → <img src="/stream"> 独立 MJPEG（仅检测框，无 HUD 黑条）
 ```
 
 画面与数据是两条独立连接：画面断了不影响数据，SSE 断了画面照常。EventSource 自带重连；MJPEG 的 `<img>` 不会自动重连，`onerror` 后 3s 重新设置 `src`（带 `?t=` 防缓存），避免手机锁屏后永久黑屏。
@@ -484,8 +492,9 @@ journalctl -u bird-detector -f          # 或 tail -f logs/service.log
 | `/observations` | 收到 `event: observation`；空闲 15s 收到心跳；客户端断开不报错 |
 | `/capture` | 200 / duplicate / 503 / 507 / 429 / 500 全覆盖；落盘 shape `(1080,1920,3)` |
 | `/capture` CSRF | 缺 `X-Requested-With` → 403 |
-| `/stats` / `/healthz` | 字段齐全；断线/停滞 → 503 |
-| `/` | 含 viewport、按钮、SSE 脚本；无外部资源引用 |
+| `/stats` / `/healthz` | 字段齐全（含 `service.conf`、`camera.width/height`）；断线/停滞 → 503 |
+| `/stream` 编码 | 不再叠加 HUD 黑条；检测框仍绘制；输出 960×540 |
+| `/` | 含 viewport、按钮、SSE 脚本、两行 HUD、固定 3 行列表；无外部资源引用 |
 
 ### 9.3 TX2 实机验收
 
@@ -501,7 +510,7 @@ journalctl -u bird-detector -f          # 或 tail -f logs/service.log
 | 温度 | 峰值 <75℃，无节流 | `tegrastats` |
 | track ID | 单鸟连续 60s 内切换 ≤1 次；两只同类交叉 10 分钟混淆 ≤3 次 | 现场录制人工核对 |
 | 下游模拟 | 同机 Python 轮询 `/latest` 10 分钟，字段/延迟/503 行为符合 `api.md` | 测试脚本 |
-| 手机 | Android Chrome 竖屏/横屏、存图、SSE/MJPEG 断线恢复、亮屏 30 分钟 | 人工 |
+| 手机 | Android Chrome 竖屏/横屏、存图、SSE/MJPEG 断线恢复、亮屏 30 分钟、0~3 只鸟切换画面不跳动 | 人工 |
 | 互斥 | 服务运行时启动 `autorecord.py` → 报摄像头占用；反向亦然 | 人工 |
 
 track ID 口径：**切换** = `track_id` 变化；**混淆** = 两只同类交叉后 ID 互换。
@@ -555,3 +564,6 @@ v2/v3 对比：L2 以 v3 为主；若现场漏检可感知，同场景切 v2 录
 10. **Python 3.6 约束**：无 `http.server.ThreadingHTTPServer`、无 `dataclasses`，沿用自定义线程服务器与普通类。
 11. **时钟**：新增 `/stats.service.clock_ok`，NTP 仍列待办。
 12. **period 跨天**：一次启动 = 一个会话，跨天不切换，写入 `api.md`。
+13. **HUD 移出画面**：删除 `_draw_hud`，MJPEG 不再叠加顶部 52px 黑条；`cam fps/尺寸/conf` 改由页面 `#hud2` 每 5s 从 `/stats` 刷新。
+14. **列表固定高度**：`#list` 从 `max-height:30vh` 改为固定 3 行（87px），track 增减不再改变画面尺寸；行元素按 `track_id` 增量更新，滚动位置不再被重置。
+15. **`/stats` 增字段**：`service.conf`、`camera.width/height`；观测 schema 仍为 1，向后兼容。

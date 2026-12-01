@@ -199,22 +199,11 @@ def _draw_detections(frame, dets, sx, sy):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1, cv2.LINE_AA)
 
 
-def _draw_hud(frame, obs, cfg, cam_fps, infer_avg):
-    h, w = frame.shape[:2]
-    cv2.rectangle(frame, (0, 0), (w, 52), (0, 0, 0), -1)
-    line1 = 'infer %.0fms  avg %.0f  |  %.1f fps  |  det %d  |  %.0fms' % (
-        obs['infer_ms'], infer_avg, obs['fps'], obs['count'],
-        obs['latency_ms'])
-    line2 = 'cam %.1f fps  |  %dx%d  |  %s  |  conf %.2f' % (
-        cam_fps, w, h, ','.join(cfg['class_names']), cfg['conf'])
-    cv2.putText(frame, line1, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                (255, 255, 255), 1, cv2.LINE_AA)
-    cv2.putText(frame, line2, (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                (200, 200, 200), 1, cv2.LINE_AA)
-
-
 def encode_loop(state, cfg):
-    """独立线程：取最新观测+原帧，画框、缩放、编码 MJPEG。"""
+    """独立线程：取最新观测+原帧，缩放、画框、编码 MJPEG。
+
+    不在画面上叠加 HUD：统计信息由手机页面显示，避免黑条遮挡画面。
+    """
     last_seq = -1
     while not state.stop.is_set():
         with state.cond:
@@ -228,8 +217,6 @@ def encode_loop(state, cfg):
         frame, obs = pair
         vis, sx, sy = _make_vis(frame, cfg['stream_width'])
         _draw_detections(vis, obs['detections'], sx, sy)
-        _draw_hud(vis, obs, cfg, state.cam_fps,
-                  _avg(state.infer_ms_hist))
         ok, buf = cv2.imencode(
             '.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), cfg['jpeg_quality']])
         if not ok:

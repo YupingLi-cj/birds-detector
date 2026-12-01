@@ -1,6 +1,6 @@
 # 检测服务 · 下游接口契约
 
-- 版本：v1.0（对应观测 `schema = 1`）
+- 版本：v1.1（对应观测 `schema = 1`；v1.1 仅新增 `/stats` 字段，兼容）
 - 日期：2026-12-01
 - 服务实现：[`service.md`](service.md)
 - 适用对象：同机喂食器进程、局域网调试脚本、手机页面
@@ -77,9 +77,10 @@ SSE 适合"实时消费、允许丢中间帧"的下游；需要一条不漏就�
 ```json
 {
   "service": {
-    "version": "1.0.0", "session": "day_20261201_153000",
+    "version": "1.1.0", "session": "day_20261201_153000",
     "engine": "models/birds_yolov8n_640_v3.engine",
     "input_size": 640, "classes": ["green","blue","mixed"],
+    "conf": 0.5,
     "no_stream": false, "clock_ok": true, "uptime_s": 3600
   },
   "pipeline": {
@@ -89,13 +90,16 @@ SSE 适合"实时消费、允许丢中间帧"的下游；需要一条不漏就�
     "frames_in": 54000, "frames_inferred": 36000,
     "detections_total": 1200, "tracks_total": 42, "saves_total": 7
   },
-  "camera": {"connected": true, "last_frame_age_ms": 67},
+  "camera": {"connected": true, "width": 1920, "height": 1080,
+             "last_frame_age_ms": 67},
   "system": {"rss_mb": 180.2, "disk_free_gb": 12.3, "temp_c": 58.0, "load1": 1.8},
   "clients": {"sse": 1, "mjpeg": 1}
 }
 ```
 
 - `infer_ms_p95` 基于最近 300 帧；验收看尾部。
+- `service.conf`：运行时的置信度阈值。
+- `camera.width/height`：最新原帧像素尺寸，无帧时为 `null`。
 - `clock_ok=false` 表示系统年份 <2025，`ts`/`session` 不可信（TX2 无 RTC）。
 - `system` 各字段读不到时为 `null`。
 - 该接口不返回观测内容，避免与 `/latest` 重复。
@@ -238,3 +242,4 @@ fetch('/capture', {
 | 日期 | 版本 | 说明 |
 |---|---|---|
 | 2026-12-01 | v1.0 | 首版：`/latest` + SSE + `/capture` + `/stats` + `/healthz`；`schema=1` |
+| 2026-12-01 | v1.1 | `/stats` 新增 `service.conf`、`camera.width/height`；MJPEG 不再叠加 HUD 黑条（检测框保留）；观测字段与 `schema=1` 不变 |

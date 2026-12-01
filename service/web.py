@@ -36,25 +36,30 @@ INDEX_HTML = """<!DOCTYPE html>
                -webkit-user-select: none; user-select: none; }
   body { display: flex; flex-direction: column; color: #eee;
          font-family: monospace; }
-  #hud { flex: 0 0 auto; padding: 6px 56px 6px 10px; font-size: 13px;
-         color: #9ad; background: #000; white-space: nowrap;
-         overflow: hidden; text-overflow: ellipsis; }
-  #hud.err { color: #ff7b7b; }
+  #hud { flex: 0 0 auto; padding: 6px 56px 6px 10px; background: #000;
+         overflow: hidden; }
+  #hud1 { font-size: 13px; color: #9ad; line-height: 1.4;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hud1.err { color: #ff7b7b; }
+  #hud2 { font-size: 11px; color: #789; line-height: 1.4; margin-top: 1px;
+          white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #wrap { flex: 1 1 auto; min-height: 0; display: flex;
           align-items: center; justify-content: center; }
-  #wrap img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #wrap img { display: block; width: 100%; height: 100%;
+              object-fit: contain; }
   #nostream { display: none; flex: 1 1 auto; align-items: center;
               justify-content: center; color: #888; font-size: 16px; }
-  #list { flex: 0 0 auto; max-height: 30vh; overflow-y: auto;
-          padding: 0 10px; }
-  .row { display: flex; gap: 8px; padding: 5px 0;
-         border-bottom: 1px solid #222; font-size: 14px; }
+  #list { flex: 0 0 auto; height: 87px; box-sizing: border-box;
+          overflow-y: auto; padding: 0 10px; }
+  .row { display: flex; align-items: center; gap: 8px; height: 29px;
+         box-sizing: border-box; border-bottom: 1px solid #222;
+         font-size: 14px; }
   .row .id { color: #9ad; width: 3em; }
   .row .cls { width: 5em; }
   .row .conf { width: 4em; text-align: right; }
   .row .age { flex: 1; text-align: right; color: #8a8; }
   .row.lost { opacity: .45; }
-  .empty { color: #666; padding: 10px 0; font-size: 14px; }
+  .empty { color: #666; height: 29px; line-height: 29px; font-size: 14px; }
   footer { flex: 0 0 auto;
            padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); }
   #cap { display: block; width: 100%; min-height: 64px; border: 0;
@@ -74,7 +79,10 @@ INDEX_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<div id="hud">连接中…</div>
+<div id="hud">
+  <div id="hud1">连接中…</div>
+  <div id="hud2">cam — · — · conf —</div>
+</div>
 <div id="wrap"><img id="stream" src="/stream" alt="stream"></div>
 <div id="nostream">流已关闭（no_stream）</div>
 <div id="list"><div class="empty">等待观测…</div></div>
@@ -83,7 +91,8 @@ INDEX_HTML = """<!DOCTYPE html>
 <a id="stats" href="/stats" target="_blank">stats</a>
 <script>
 (function () {
-  var hud = document.getElementById('hud');
+  var hud1 = document.getElementById('hud1');
+  var hud2 = document.getElementById('hud2');
   var list = document.getElementById('list');
   var img = document.getElementById('stream');
   var wrap = document.getElementById('wrap');
@@ -93,45 +102,97 @@ INDEX_HTML = """<!DOCTYPE html>
   var timer = null;
   var noStream = false;
 
-  function esc(s) {
-    return String(s).replace(/[&<>"']/g, function (c) {
-      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
-    });
+  var rows = {};          // track_id -> 行元素，增量更新，避免滚动位置重置
+  var emptyEl = document.querySelector('#list .empty');
+
+  function makeRow() {
+    var el = document.createElement('div');
+    el.className = 'row';
+    var r = {el: el};
+    var names = ['id', 'cls', 'conf', 'age'];
+    var i;
+    for (i = 0; i < names.length; i++) {
+      r[names[i]] = document.createElement('span');
+      r[names[i]].className = names[i];
+      el.appendChild(r[names[i]]);
+    }
+    return r;
   }
 
-  function render(obs) {
-    hud.className = '';
-    hud.textContent = obs.fps.toFixed(1) + 'fps · ' +
-      obs.infer_ms.toFixed(0) + 'ms · ' + obs.count + '只 · ' +
-      obs.latency_ms.toFixed(0) + 'ms';
+  function clearRows() {
+    var ids = Object.keys(rows);
+    var i;
+    for (i = 0; i < ids.length; i++) {
+      list.removeChild(rows[ids[i]].el);
+    }
+    rows = {};
+  }
+
+  function renderList(obs) {
+    var tracks = obs.tracks || [];
+    var i, t, r, lost, conf;
+    if (!tracks.length) {
+      clearRows();
+      if (!emptyEl) {
+        emptyEl = document.createElement('div');
+        emptyEl.className = 'empty';
+      }
+      emptyEl.textContent = '画面中暂无鸟';
+      if (emptyEl.parentNode !== list) {
+        list.appendChild(emptyEl);
+      }
+      return;
+    }
+    if (emptyEl && emptyEl.parentNode === list) {
+      list.removeChild(emptyEl);
+    }
+
     var confMap = {};
-    var i, d;
+    var d;
     for (i = 0; i < obs.detections.length; i++) {
       d = obs.detections[i];
       confMap[d.track_id] = d.conf;
     }
-    if (!obs.tracks || !obs.tracks.length) {
-      list.innerHTML = '<div class="empty">画面中暂无鸟</div>';
-      return;
-    }
-    var rows = [];
-    var t, lost, conf;
-    for (i = 0; i < obs.tracks.length; i++) {
-      t = obs.tracks[i];
+    tracks = tracks.slice(0).sort(function (a, b) {
+      return a.track_id - b.track_id;
+    });
+    var seen = {};
+    for (i = 0; i < tracks.length; i++) {
+      t = tracks[i];
+      seen[t.track_id] = true;
+      r = rows[t.track_id];
+      if (!r) {
+        r = makeRow();
+        rows[t.track_id] = r;
+      }
       lost = t.lost_s > 0;
       conf = confMap[t.track_id];
-      rows.push('<div class="row' + (lost ? ' lost' : '') + '">' +
-        '<span class="id">#' + t.track_id + '</span>' +
-        '<span class="cls">' + esc(t.cls) + '</span>' +
-        '<span class="conf">' +
-          (conf === undefined ? '' : (conf * 100).toFixed(0) + '%') +
-        '</span>' +
-        '<span class="age">' +
-          (lost ? '-' + t.lost_s.toFixed(1) + 's'
-                : t.age_s.toFixed(1) + 's') +
-        '</span></div>');
+      r.el.className = 'row' + (lost ? ' lost' : '');
+      r.id.textContent = '#' + t.track_id;
+      r.cls.textContent = t.cls;
+      r.conf.textContent = conf === undefined ? ''
+        : (conf * 100).toFixed(0) + '%';
+      r.age.textContent = lost ? '-' + t.lost_s.toFixed(1) + 's'
+                               : t.age_s.toFixed(1) + 's';
+      if (list.children[i] !== r.el) {
+        list.insertBefore(r.el, list.children[i] || null);
+      }
     }
-    list.innerHTML = rows.join('');
+    var ids = Object.keys(rows);
+    for (i = 0; i < ids.length; i++) {
+      if (!seen[ids[i]]) {
+        list.removeChild(rows[ids[i]].el);
+        delete rows[ids[i]];
+      }
+    }
+  }
+
+  function render(obs) {
+    hud1.className = '';
+    hud1.textContent = obs.fps.toFixed(1) + 'fps · ' +
+      obs.infer_ms.toFixed(0) + 'ms · ' + obs.count + '只 · ' +
+      obs.latency_ms.toFixed(0) + 'ms';
+    renderList(obs);
   }
 
   function show(text, ok) {
@@ -142,20 +203,36 @@ INDEX_HTML = """<!DOCTYPE html>
     timer = setTimeout(function () { toast.classList.remove('show'); }, 2200);
   }
 
-  fetch('/stats', {cache: 'no-store'})
-    .then(function (r) { return r.json(); })
-    .then(function (s) {
-      noStream = !!(s.service && s.service.no_stream);
-      if (noStream) {
-        wrap.style.display = 'none';
-        nostream.style.display = 'flex';
-      }
-    })
-    .catch(function () {});
+  function refreshStats() {
+    fetch('/stats', {cache: 'no-store'})
+      .then(function (r) { return r.json(); })
+      .then(function (s) {
+        noStream = !!(s.service && s.service.no_stream);
+        if (noStream) {
+          wrap.style.display = 'none';
+          nostream.style.display = 'flex';
+        }
+        var cam = s.pipeline && typeof s.pipeline.cam_fps === 'number'
+          ? s.pipeline.cam_fps : null;
+        var c = s.camera || {};
+        var size = c.width && c.height ? c.width + '×' + c.height : '—';
+        var conf = s.service && typeof s.service.conf === 'number'
+          ? s.service.conf : null;
+        hud2.textContent = 'cam ' +
+          (cam === null ? '—' : cam.toFixed(1) + 'fps') + ' · ' +
+          size + ' · conf ' + (conf === null ? '—' : conf.toFixed(2));
+      })
+      .catch(function () {});
+  }
+
+  refreshStats();
+  setInterval(refreshStats, 5000);
 
   fetch('/latest', {cache: 'no-store'})
     .then(function (r) { return r.json(); })
-    .then(render)
+    .then(function (obs) {
+      if (obs && typeof obs.fps === 'number') { render(obs); }
+    })
     .catch(function () {});
 
   var es = new EventSource('/observations');
@@ -163,12 +240,12 @@ INDEX_HTML = """<!DOCTYPE html>
     try { render(JSON.parse(ev.data)); } catch (e) {}
   });
   es.onopen = function () {
-    hud.className = '';
-    hud.textContent = '已连接，等待观测…';
+    hud1.className = '';
+    hud1.textContent = '已连接，等待观测…';
   };
   es.onerror = function () {
-    hud.className = 'err';
-    hud.textContent = '观测断开，重连中…';
+    hud1.className = 'err';
+    hud1.textContent = '观测断开，重连中…';
   };
 
   img.onerror = function () {
@@ -452,6 +529,7 @@ class ServiceHandler(BaseHTTPRequestHandler):
             'engine': self.info.get('engine'),
             'input_size': self.info.get('input_size'),
             'classes': self.info.get('classes'),
+            'conf': self.cfg['conf'],
             'no_stream': bool(self.cfg['no_stream']),
             'clock_ok': time.localtime().tm_year >= 2025,
             'uptime_s': round(now - state.started_mono, 1),
@@ -474,6 +552,8 @@ class ServiceHandler(BaseHTTPRequestHandler):
         }
         camera = {
             'connected': bool(state.camera_connected),
+            'width': int(frame.shape[1]) if frame is not None else None,
+            'height': int(frame.shape[0]) if frame is not None else None,
             'last_frame_age_ms': round((now - frame_mono) * 1000.0, 0)
                                  if frame is not None else None,
         }
