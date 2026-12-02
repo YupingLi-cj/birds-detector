@@ -1,0 +1,23 @@
+{
+  "engine_path": "models/birds_yolov8n_640_v3.engine",
+  "class_names": ["green", "blue", "mixed"],
+  "conf": 0.5,
+  "nms": 0.45,
+  "device": "/dev/video0",
+  "cam_width": 1920,
+  "cam_height": 1080,
+  "cam_fps": 15.0,
+  "infer_fps": 10.0,
+  "stream_width": 960,
+  "jpeg_quality": 80,
+  "save_jpeg_quality": 95,
+  "no_stream": false,
+  "track_iou_th": 0.3,
+  "track_lost_s": 1.5,
+  "bind": "0.0.0.0",
+  "port": 8080,
+  "out_dir": "dataset/captures",
+  "period": null,
+  "log_dir": "logs",
+  "log_level": "INFO"
+}
