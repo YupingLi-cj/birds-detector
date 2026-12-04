@@ -3,13 +3,16 @@
 Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计数量，为喂食器控制提供输入。
 当前进度：**阶段 2 · 检测服务**（v3.0 模型已就绪；C5 检测服务 v1.1 已实现，10 FPS 实测达标，待 24h 验收）。
 
+当前进度：**阶段 1 · 训练**（v1.0 / v2.0 / v3.0 / v4.0 已完成，L1 门线通过；**v4.0 待 TX2 实测**，见 `docs/phase1-training.md` §5.4）。
+> v4.0 在干净同口径（557 张 / 682 框）上与 v3.0 持平：mAP50-95 0.865 vs 0.864，夜间帧级数量正确率 98.2% vs 96.0%。此前报告里的“v3 比 v4 高 0.019”是划分泄漏造成的假象，详见 §5.4。
+
 ## 文档
 
 | 文档 | 内容 |
 |---|---|
 | [`docs/design.md`](docs/design.md) | 设计方案 v1.0（定稿）：需求、架构、验收门线 |
 | [`docs/phase0-implementation.md`](docs/phase0-implementation.md) | 阶段 0 采集实现方案 + 实测修订记录 |
-| [`docs/phase1-training.md`](docs/phase1-training.md) | 阶段 1 训练方案：数据现状、按段划分、超参选型、门线可执行性 |
+| [`docs/phase1-training.md`](docs/phase1-training.md) | 阶段 1 训练方案：数据现状、按段划分、超参选型、门线可执行性、v1~v4 迭代记录 |
 | [`docs/storage.md`](docs/storage.md) | NAS 素材库：挂载、排障、风险 |
 | [`docs/autorecord.md`](docs/autorecord.md) | 自动事件录制（C1c）：检测到鸟才写盘、参数、存储约束、实测 |
 | [`docs/live-preview-capture.md`](docs/live-preview-capture.md) | 实时预览单帧存图：目录约定、`POST /capture` 接口、移动端 UI（临时工具） |
@@ -20,7 +23,7 @@ Jetson TX2 上识别三只虎皮鹦鹉个体（green / blue / mixed）并统计�
 
 - 识别端：Jetson TX2 / JetPack 4.6.1（L4T R32.7.1）/ Python 3.6 / TensorRT 8.2
 - 摄像头：USB `/dev/video0`，1080p mjpeg（`/dev/video1` 是板载 CSI，勿用）
-- 训练端：独立 NVIDIA 显卡 PC（ultralytics，YOLOv8n）
+- 训练端：独立 NVIDIA 显卡 PC（ultralytics，YOLOv8n），接入方式见 `docs/phase1-training.md` §2（局域网直连 / 局域网外隧道）
 
 ## 常用命令
 
