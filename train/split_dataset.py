@@ -34,7 +34,23 @@ def parse_args():
                         help="验证集段占比，默认 0.15")
     parser.add_argument("--seed", type=int, default=42,
                         help="随机种子，默认 42")
+    parser.add_argument("--freeze-val-from", type=Path, default=None,
+                        help="沿用已有 val 清单，按其视频段冻结验证集。段内新增的图一并进验证集，"
+                             "保证段级一致与跨代可比；不再随机抽取")
+    parser.add_argument("--holdout-from", type=Path, default=None,
+                        help="额外留出到验证集的图片清单（按帧指定，不扩展到整段），"
+                             "产物另存 val_holdout.txt 以便单独评估")
     return parser.parse_args()
+
+
+def load_name_list(path):
+    """读取文件名清单，返回 basename 集合。清单可含绝对路径，只取文件名。"""
+    names = set()
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line:
+            names.add(Path(line).name)
+    return names
 
 
 def collect_items(dataset):
@@ -168,15 +184,46 @@ def main():
     items = collect_items(args.dataset)
     segments = group_by_segment(items)
 
-    val_segments = pick_val_segments(segments, args.val_ratio, args.seed)
-    val_segments = ensure_coverage(segments, val_segments, args.seed)
+    all_names = {item["image"].name for item in items}
+    if args.freeze_val_from:
+        frozen_names = load_name_list(args.freeze_val_from)
+        val_segments = {item["segment"] for item in items if item["image"].name in frozen_names}
+        vanished = frozen_names - all_names
+        print(f"冻结验证段 {len(val_segments)} 个（沿用 {args.freeze_val_from}），"
+              f"清单 {len(frozen_names)} 张，其中已不存在 {len(vanished)} 张")
+    else:
+        val_segments = pick_val_segments(segments, args.val_ratio, args.seed)
+        val_segments = ensure_coverage(segments, val_segments, args.seed)
 
-    train_items = [item for item in items if item["segment"] not in val_segments]
-    val_items = [item for item in items if item["segment"] in val_segments]
+    holdout_names = set()
+    if args.holdout_from:
+        holdout_names = load_name_list(args.holdout_from)
+        unknown = holdout_names - all_names
+        if unknown:
+            raise SystemExit(
+                f"holdout 清单有 {len(unknown)} 张不在数据集里: {sorted(unknown)[:5]}"
+            )
+        conflict = {item["image"].name for item in items
+                    if item["segment"] in val_segments} & holdout_names
+        if conflict:
+            raise SystemExit(
+                f"holdout 与冻结验证段冲突 {len(conflict)} 张: {sorted(conflict)[:5]}"
+            )
+
+    train_items, val_items, holdout_items = [], [], []
+    for item in items:
+        if item["image"].name in holdout_names:
+            holdout_items.append(item)
+        elif item["segment"] in val_segments:
+            val_items.append(item)
+        else:
+            train_items.append(item)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     train_count = write_list(args.out_dir / "train.txt", train_items)
     val_count = write_list(args.out_dir / "val.txt", val_items)
+    if holdout_items:
+        write_list(args.out_dir / "val_holdout.txt", holdout_items)
     write_yaml(args.out_dir / "birds.yaml", args.dataset, args.out_dir)
 
     total_box = sum(item["box_count"] for item in items)
@@ -186,9 +233,13 @@ def main():
     summarize("全部", items)
     summarize("训练集", train_items)
     summarize("验证集", val_items)
+    if holdout_items:
+        summarize("难例留出集", holdout_items)
     print(f"--- 产物 ---")
     print(f"  {args.out_dir / 'train.txt'}  ({train_count} 行)")
     print(f"  {args.out_dir / 'val.txt'}  ({val_count} 行)")
+    if holdout_items:
+        print(f"  {args.out_dir / 'val_holdout.txt'}  ({len(holdout_items)} 行)")
     print(f"  {args.out_dir / 'birds.yaml'}  (共 {total_box} 个框)")
 
     overlap = set(item["segment"] for item in train_items) & val_segments
