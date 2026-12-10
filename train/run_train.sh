@@ -11,6 +11,7 @@
 #   GPU_ID     显卡编号，默认 0
 #   EPOCHS     训练轮数，默认 150（已验证足够，见 docs/phase1-training.md §5.4）
 #   PATIENCE   早停耐心，默认 30；设 0 关闭早停跑满 EPOCHS（仅诊断用）
+#   DATA       数据集配置，默认 dataset/split/birds.yaml（相对工作区）
 #
 # 注意：cos_lr 按 EPOCHS 规划退火终点，改轮数会连带改变学习率轨迹，
 # 不同 EPOCHS 的两组结果不是“只差轮数”的严格对照。
@@ -21,6 +22,11 @@ run_name="${RUN_NAME:-yolov8n_640}"
 gpu_id="${GPU_ID:-0}"
 epochs="${EPOCHS:-150}"
 patience="${PATIENCE:-30}"
+data="${DATA:-dataset/split/birds.yaml}"
+case "${data}" in
+  /*) ;;
+  *) data="${workspace_root}/${data}" ;;
+esac
 log_dir="${workspace_root}/logs"
 mkdir -p "${log_dir}"
 log_file="${log_dir}/${run_name}_$(date +%Y%m%d_%H%M%S).log"
@@ -31,13 +37,13 @@ export YOLO_CONFIG_DIR="${workspace_root}/.ultralytics"
 # 权重与依赖均已本地就绪，全部走离线模式
 export YOLO_OFFLINE=1
 
-echo "== 训练开始：${run_name}，GPU ${gpu_id}，${epochs} 轮，patience ${patience}，日志 ${log_file} =="
+echo "== 训练开始：${run_name}，GPU ${gpu_id}，${epochs} 轮，patience ${patience}，数据 ${data} =="
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 
 cd "${workspace_root}"
 "${workspace_root}/venv_bird/bin/yolo" detect train \
   model="${workspace_root}/weights/yolov8n.pt" \
-  data="${workspace_root}/dataset/split/birds.yaml" \
+  data="${data}" \
   imgsz=640 \
   epochs="${epochs}" \
   batch=32 \
