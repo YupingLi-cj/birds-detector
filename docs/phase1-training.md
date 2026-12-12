@@ -21,7 +21,7 @@
 | Python / torch | 独立 venv 复用 `/disk/conda/mmtrain` 的 Python 3.9.23 + torch 2.5.0+cu118 + torchvision 0.20.0 + onnx 1.19.1 |
 | venv 位置 | `/disk/.workspace/venv_bird`（`--system-site-packages`，不重复下载 torch） |
 | 磁盘 | `/disk` 7.3 TB，可用 4.1 TB |
-| 外网 | pypi / 清华镜像可达；**GitHub 与代理均不可达** |
+| 外网 | pypi / 清华镜像可达；**GitHub 不可达**（预训练权重改从 HuggingFace 镜像取） |
 
 **访问方式**（两种，按所处网络选一种）：
 
@@ -660,8 +660,8 @@ ONNX 一致性：ONNX 在 val_nat 826 张上 mAP50 0.991 / mAP50-95 0.865，与 
 ## 6 复现
 
 ```bash
-# 0. 选一种方式接入（局域网直连 / 局域网外走隧道，见 §2）
-ssh <user>@<训练机IP>          # 局域网
+# 0. 选一种方式接入（局域网直连 / 局域网外隧道，见 §2）
+ssh <user>@<训练机IP>            # 局域网
 ssh -p 2222 <user>@127.0.0.1    # 局域网外隧道
 cd /disk/.workspace
 

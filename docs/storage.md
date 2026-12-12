@@ -12,9 +12,9 @@
 |---|---|
 | 共享 | `//<NAS_IP>/bird`（Samba / SMB，user=<user>，WORKGROUP） |
 | 协议栈 | `rclone mount`（用户态 FUSE，无需 root，SMB2/3） |
-| 挂载点 | `/home/<user>/nas`（脚本里为 `$HOME/nas`） |
+| 挂载点 | `~/nas`（即 `$HOME/nas`） |
 | 容量 | 927G 总量 / 已用 267G / **可用 660G** |
-| 项目内接入 | `dataset/raw/videos -> /home/<user>/nas/videos/`（绝对路径软链，已被 `.gitignore` 的 `dataset/` 覆盖，不入库） |
+| 项目内接入 | `dataset/raw/videos -> ~/nas/videos/`（绝对路径软链，已被 `.gitignore` 的 `dataset/` 覆盖，不入库） |
 | 挂载脚本 | `~/bin/nas`（个人运维工具，**不在本仓库**；依赖 `rclone` + `~/.config/rclone/rclone.conf` 的 `[nas]` remote） |
 | 挂载参数 | `--vfs-cache-mode writes --vfs-cache-max-size 2G --dir-cache-time 10s` |
 | 日志 | `~/.cache/rclone/nas.log` |
@@ -41,7 +41,7 @@ NAS（~/nas）
 
 抽帧图不放 NAS 的原因：makesense.ai 人工分拣与后续训练要频繁读大量小文件，走 SMB 会明显拖慢操作；且这些是"工作中"数据，不是冷数据。
 
-软链写成**绝对路径**（`/home/<user>/nas/videos`）。换用户名、换机器、或重装后必须重建：
+软链写成**绝对路径**（`~/nas/videos`）。换用户名、换机器、或重装后必须重建：
 
 ```bash
 ln -sfn "$HOME/nas/videos" dataset/raw/videos
@@ -86,7 +86,7 @@ C1c 的 MJPG 事件文件更大：约 2.2MB/s（18Mbps），程序按 **500MB / 
 | `素材库目录不可访问` / `dataset/raw/videos` 软链目标不存在 | NAS 未挂载，或挂载已失效（dead FUSE） | `nas`；仍失败看 `nas status` 与 `~/.cache/rclone/nas.log` |
 | `素材库落盘位置不在网络挂载上`（fstype=ext4/unknown） | `~/nas` 只是本机目录 —— 曾在本机创建过 `videos/`，或压根没挂 | `nas` 挂载后重试；见下方"本地残留目录" |
 | `nas status` 报"挂载点存在但连接已失效" | 网络中断留下 dead FUSE | `nas umount`（脚本会 lazy 卸载）后 `nas` |
-| 挂载失败 | NAS 未开机/网线/凭据/`rclone.conf` 缺失 | 脚本会打印 rclone 日志尾部；先确认 `ping <NAS_IP>` |
+| 挂载失败 | NAS 未开机/网线/凭据/`rclone.conf` 缺失 | 脚本会打印 rclone 日志尾部；先确认 NAS 可 ping 通 |
 | 容量紧张 | 原始视频长期累积 | `df -h ~/nas`；`nas status` 同看。见 §5 清理口径 |
 
 ### 本地残留目录（最容易踩的坑）

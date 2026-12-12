@@ -262,7 +262,7 @@ nms   = 0.45
 
 eMMC 可用仅 13GB，按实测 1.46Mbps（≈0.66GB/小时）撑不住阶段 0 的采集量 → 原始视频库改存局域网 NAS，抽帧图与标注仍留本地。完整运维说明见 `docs/storage.md`。
 
-接入方式：`dataset/raw/videos → /home/<user>/nas/videos`（rclone SMB → FUSE，可用 660GB）；挂载使用 `~/bin/nas`（个人运维工具，**不在本仓库**，理由见 R8 末段）。
+接入方式：`dataset/raw/videos → ~/nas/videos`（rclone SMB → FUSE，可用 660GB）；挂载使用 `~/bin/nas`（个人运维工具，**不在本仓库**，理由见 R8 末段）。
 
 迁移时发现两处缺陷，均会静默把录像写进 28GB 系统盘：
 
